@@ -3,7 +3,7 @@ import { ActivityIndicator, View, StyleSheet } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { AuthProvider, useAuth } from './src/context/AuthContext';
 import { LoginScreen } from './src/screens/LoginScreen';
-import { OwnerDashboardScreen } from './src/screens/OwnerDashboardScreen';
+import { OwnerDashboardScreen } from './src/screens/owner/OwnerDashboardScreen';
 import { TeacherDashboardScreen } from './src/screens/TeacherDashboardScreen';
 import { StudentDashboardScreen } from './src/screens/StudentDashboardScreen';
 
