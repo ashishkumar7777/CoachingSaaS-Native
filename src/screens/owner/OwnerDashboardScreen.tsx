@@ -20,9 +20,11 @@ import {
   TrendingUp,
   Home,
   Search,
+  Layers,
 } from 'lucide-react-native';
 import { useAuth } from '../../context/AuthContext';
 import { supabase } from '../../services/supabase';
+import { getClassGroups } from '../../services/classGroupsService';
 import {
   OwnerFeeLedgerScreen,
   OwnerFeePaymentItem,
@@ -32,9 +34,17 @@ import { OwnerFacultyScreen, OwnerTeacherItem } from './OwnerFacultyScreen';
 import { OwnerStudentRosterScreen } from './OwnerStudentRosterScreen';
 import { OwnerStudent360Screen } from './OwnerStudent360Screen';
 import { OwnerSettingsScreen } from './OwnerSettingsScreen';
+import { OwnerClassGroupsScreen } from './OwnerClassGroupsScreen';
 import { BroadcastNoticeModal } from '../../components/owner/BroadcastNoticeModal';
 
-type OwnerRoute = 'home' | 'fees' | 'teachers' | 'students' | 'directory' | 'settings';
+type OwnerRoute =
+  | 'home'
+  | 'fees'
+  | 'teachers'
+  | 'students'
+  | 'directory'
+  | 'groups'
+  | 'settings';
 
 const getMonthKey = (date: Date): string => {
   const y = date.getFullYear();
@@ -61,6 +71,7 @@ export const OwnerDashboardScreen: React.FC = () => {
 
   const [route, setRoute] = useState<OwnerRoute>('home');
   const [noticeModalVisible, setNoticeModalVisible] = useState(false);
+  const [groupsCount, setGroupsCount] = useState<number>(0);
 
   const [students, setStudents] = useState<OwnerStudentItem[]>([]);
   const [teachers, setTeachers] = useState<OwnerTeacherItem[]>([]);
@@ -83,7 +94,7 @@ export const OwnerDashboardScreen: React.FC = () => {
     if (!instituteId) return;
     setRefreshing(true);
     try {
-      const [studentsRes, teachersRes, paymentsRes, instRes] = await Promise.all([
+      const [studentsRes, teachersRes, paymentsRes, instRes, groupsList] = await Promise.all([
         supabase
           .from('profiles')
           .select('*')
@@ -102,6 +113,7 @@ export const OwnerDashboardScreen: React.FC = () => {
           .eq('institute_id', instituteId)
           .order('fee_month', { ascending: false }),
         supabase.from('institutes').select('name').eq('id', instituteId).single(),
+        getClassGroups(instituteId).catch(() => []),
       ]);
 
       if (!studentsRes.error && studentsRes.data) {
@@ -116,6 +128,7 @@ export const OwnerDashboardScreen: React.FC = () => {
       if (!instRes.error && instRes.data?.name) {
         setInstituteName(instRes.data.name);
       }
+      setGroupsCount(groupsList.length);
     } finally {
       setRefreshing(false);
     }
@@ -206,6 +219,16 @@ export const OwnerDashboardScreen: React.FC = () => {
     );
   }
 
+  if (route === 'groups') {
+    return (
+      <OwnerClassGroupsScreen
+        instituteId={instituteId}
+        onBack={() => setRoute('home')}
+        onDataChanged={loadOwnerData}
+      />
+    );
+  }
+
   if (route === 'settings') {
     return (
       <OwnerSettingsScreen
@@ -276,6 +299,17 @@ export const OwnerDashboardScreen: React.FC = () => {
       cardBg: '#ecfeff',
       borderColor: '#a5f3fc',
       onPress: () => setRoute('directory'),
+    },
+    {
+      id: 'groups',
+      title: 'Class Groups & Batches',
+      subtitle: `${groupsCount} ${groupsCount === 1 ? 'batch' : 'batches'} · Create & assign`,
+      icon: Layers,
+      iconBg: '#f3e8ff',
+      iconColor: '#7e22ce',
+      cardBg: '#faf5ff',
+      borderColor: '#e9d5ff',
+      onPress: () => setRoute('groups'),
     },
     {
       id: 'settings',

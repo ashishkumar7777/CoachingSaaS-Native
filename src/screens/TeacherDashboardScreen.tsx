@@ -9,8 +9,8 @@ import {
   Modal,
   StyleSheet,
   Alert,
-  ActivityIndicator,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   CalendarCheck,
   Camera,
@@ -29,10 +29,10 @@ import {
   Trash2,
   XCircle,
   UserCheck,
-  Calendar as CalendarIcon,
   Phone,
   User as UserIcon,
   KeyRound,
+  Layers,
 } from 'lucide-react-native';
 import { useAuth } from '../context/AuthContext';
 import { supabase } from '../services/supabase';
@@ -46,6 +46,14 @@ interface StudentProfile {
   monthly_fee?: number;
   attendance_rate?: number;
   enrolled_subjects?: string[];
+}
+
+interface AssignedBatchItem {
+  id: string;
+  name: string;
+  fee_amount?: number;
+  billing_cycle?: string;
+  student_ids: string[];
 }
 
 interface TestResultRow {
@@ -71,6 +79,7 @@ interface MaterialRow {
 }
 
 type TeacherModal =
+  | 'batches'
   | 'attendance'
   | 'notes'
   | 'marks'
@@ -101,10 +110,15 @@ const computeGrade = (obtained: number, total: number): string => {
 };
 
 export const TeacherDashboardScreen: React.FC = () => {
+  const insets = useSafeAreaInsets();
   const { currentUser, logout, refreshProfile } = useAuth();
   const instituteId = currentUser?.institute_id || 'inst_demo_01';
 
   const [activeModal, setActiveModal] = useState<TeacherModal>(null);
+  const [assignedBatches, setAssignedBatches] = useState<AssignedBatchItem[]>([]);
+  const [selectedBatchId, setSelectedBatchId] = useState<string>('ALL');
+  const [drilldownBatchId, setDrilldownBatchId] = useState<string | null>(null);
+
   const [assignedStudents, setAssignedStudents] = useState<StudentProfile[]>([]);
   const [paidStudentIdsThisMonth, setPaidStudentIdsThisMonth] = useState<Set<string>>(new Set());
   const [refreshing, setRefreshing] = useState<boolean>(false);
@@ -140,7 +154,6 @@ export const TeacherDashboardScreen: React.FC = () => {
   const [deletingMaterialId, setDeletingMaterialId] = useState<string | null>(null);
   const [targetClass, setTargetClass] = useState<string>(assignedClasses[0] || '10th');
   const [classFilter, setClassFilter] = useState<string>('ALL');
-  const [batchClassFilter, setBatchClassFilter] = useState<string>('ALL');
 
   const [chapterTitle, setChapterTitle] = useState<string>('');
   const [rawDriveUrl, setRawDriveUrl] = useState<string>('');
@@ -170,12 +183,13 @@ export const TeacherDashboardScreen: React.FC = () => {
     setChapterTitle('');
     setRawDriveUrl('');
     setPageCount('12 Pages');
-    setTargetClass(assignedClasses[0] || '10th');
+    setTargetClass(assignedBatches[0]?.name || assignedClasses[0] || '10th');
   };
 
   const closeActiveModal = () => {
     handleCancelEditMaterial();
     setSelectedStudentProfile(null);
+    setDrilldownBatchId(null);
     setNewPin('');
     setConfirmPin('');
     setActiveModal(null);
@@ -191,47 +205,89 @@ export const TeacherDashboardScreen: React.FC = () => {
       .order('created_at', { ascending: true });
 
     if (!error && data) {
+      const batchNames = assignedBatches.map((b) => b.name.toLowerCase());
       const filtered = (data as MaterialRow[]).filter((m) => {
-        const matClass = (m.target_class || 'All').trim();
-        if (matClass.toLowerCase() === 'all') return true;
-        return assignedClasses.some((ac) => ac.toLowerCase() === matClass.toLowerCase());
+        const matClass = (m.target_class || 'All').trim().toLowerCase();
+        if (matClass === 'all') return true;
+        if (batchNames.includes(matClass)) return true;
+        return assignedClasses.some((ac) => ac.toLowerCase() === matClass);
       });
       setDbMaterials(filtered);
     }
-  }, [instituteId, teacherSubject, assignedClasses]);
+  }, [instituteId, teacherSubject, assignedClasses, assignedBatches]);
 
   const fetchStudentsAndStats = useCallback(async () => {
     if (!instituteId) return;
     setRefreshing(true);
     try {
-      const [profilesRes, feePaymentsRes, testsRes] = await Promise.all([
-        supabase
-          .from('profiles')
-          .select('*')
-          .eq('institute_id', instituteId)
-          .eq('role', 'student')
-          .order('name', { ascending: true }),
-        supabase
-          .from('fee_payments')
-          .select('student_id')
-          .eq('institute_id', instituteId)
-          .eq('fee_month', currentMonthKey)
-          .eq('status', 'PAID'),
-        supabase
-          .from('test_results')
-          .select('*')
-          .eq('institute_id', instituteId)
-          .eq('subject', teacherSubject)
-          .order('test_date', { ascending: false }),
-      ]);
+      const [profilesRes, feePaymentsRes, testsRes, batchesRes, enrollmentsRes] =
+        await Promise.all([
+          supabase
+            .from('profiles')
+            .select('*')
+            .eq('institute_id', instituteId)
+            .eq('role', 'student')
+            .order('name', { ascending: true }),
+          supabase
+            .from('fee_payments')
+            .select('student_id')
+            .eq('institute_id', instituteId)
+            .eq('fee_month', currentMonthKey)
+            .eq('status', 'PAID'),
+          supabase
+            .from('test_results')
+            .select('*')
+            .eq('institute_id', instituteId)
+            .eq('subject', teacherSubject)
+            .order('test_date', { ascending: false }),
+          currentUser?.id
+            ? supabase
+                .from('class_groups')
+                .select('id, name, fee_amount, billing_cycle')
+                .eq('institute_id', instituteId)
+                .eq('teacher_id', currentUser.id)
+                .eq('is_active', true)
+                .order('created_at', { ascending: true })
+            : Promise.resolve({ data: [], error: null }),
+          supabase
+            .from('student_class_groups')
+            .select('student_id, class_group_id')
+            .eq('institute_id', instituteId)
+            .eq('is_active', true),
+        ]);
 
       const paidSet = new Set<string>(
         ((feePaymentsRes.data as any[]) || []).map((row) => row.student_id)
       );
       setPaidStudentIdsThisMonth(paidSet);
 
-      const students = ((profilesRes.data as StudentProfile[]) || [])
+      const rawBatches = ((batchesRes as any)?.data as any[]) || [];
+      const enrollmentRows = ((enrollmentsRes as any)?.data as any[]) || [];
+
+      const builtBatches: AssignedBatchItem[] = rawBatches.map((b) => ({
+        id: b.id,
+        name: b.name,
+        fee_amount: b.fee_amount,
+        billing_cycle: b.billing_cycle,
+        student_ids: enrollmentRows
+          .filter((e) => e.class_group_id === b.id)
+          .map((e) => e.student_id),
+      }));
+      setAssignedBatches(builtBatches);
+
+      const batchEnrolledStudentIds = new Set<string>(
+        builtBatches.flatMap((b) => b.student_ids)
+      );
+
+      const allProfiles = (profilesRes.data as StudentProfile[]) || [];
+      const students = allProfiles
         .filter((s) => {
+          // If teacher has explicit assigned class_groups, include students in those batches
+          if (builtBatches.length > 0) {
+            return batchEnrolledStudentIds.has(s.id);
+          }
+
+          // Fallback to legacy subject + assigned_classes filter
           const matchesSubject = !s.enrolled_subjects
             ? true
             : Array.isArray(s.enrolled_subjects)
@@ -293,12 +349,15 @@ export const TeacherDashboardScreen: React.FC = () => {
     } finally {
       setRefreshing(false);
     }
-  }, [instituteId, teacherSubject, assignedClasses, currentMonthKey, examTotalMarks]);
+  }, [instituteId, currentUser?.id, teacherSubject, assignedClasses, currentMonthKey, examTotalMarks]);
 
   useEffect(() => {
     fetchStudentsAndStats();
+  }, [fetchStudentsAndStats]);
+
+  useEffect(() => {
     fetchLiveMaterials();
-  }, [instituteId, teacherSubject]);
+  }, [fetchLiveMaterials]);
 
   const handleToggleChapterLock = async (chap: MaterialRow) => {
     const newStatus = !(chap.is_unlocked ?? true);
@@ -328,7 +387,7 @@ export const TeacherDashboardScreen: React.FC = () => {
     setChapterTitle(chap.chapter_title);
     setRawDriveUrl(chap.pdf_url || '');
     setPageCount(chap.page_count || '12 Pages');
-    setTargetClass(chap.target_class || assignedClasses[0] || '10th');
+    setTargetClass(chap.target_class || assignedBatches[0]?.name || assignedClasses[0] || '10th');
     setActiveModal('notes');
   };
 
@@ -396,15 +455,13 @@ export const TeacherDashboardScreen: React.FC = () => {
     }
   };
 
-  const visibleStudents = useMemo(
-    () =>
-      assignedStudents.filter((s) =>
-        batchClassFilter === 'ALL'
-          ? true
-          : (s.class_name || '10th').toLowerCase() === batchClassFilter.toLowerCase()
-      ),
-    [assignedStudents, batchClassFilter]
-  );
+  const visibleStudents = useMemo(() => {
+    if (selectedBatchId === 'ALL') return assignedStudents;
+    const batch = assignedBatches.find((b) => b.id === selectedBatchId);
+    if (!batch) return assignedStudents;
+    const allowedIds = new Set(batch.student_ids);
+    return assignedStudents.filter((s) => allowedIds.has(s.id));
+  }, [assignedStudents, assignedBatches, selectedBatchId]);
 
   const toggleAttendance = (id: string) => {
     setAttendanceState((prev) => ({
@@ -440,7 +497,6 @@ export const TeacherDashboardScreen: React.FC = () => {
 
       if (error) throw error;
 
-      // Recalculate attendance_rate per student
       for (const st of visibleStudents) {
         const { data: allRecs } = await supabase
           .from('attendance_records')
@@ -639,10 +695,7 @@ export const TeacherDashboardScreen: React.FC = () => {
       : (chap.target_class || 'All').toLowerCase() === classFilter.toLowerCase()
   );
 
-  const directoryStudents = assignedStudents.filter((s) => {
-    const matchesClass =
-      batchClassFilter === 'ALL' ||
-      (s.class_name || '10th').toLowerCase() === batchClassFilter.toLowerCase();
+  const directoryStudents = visibleStudents.filter((s) => {
     const isPaid = paidStudentIdsThisMonth.has(s.id);
     const matchesFee =
       studentFeeFilter === 'ALL' ||
@@ -651,10 +704,43 @@ export const TeacherDashboardScreen: React.FC = () => {
     const q = studentSearchQuery.trim().toLowerCase();
     const matchesSearch =
       !q || s.name.toLowerCase().includes(q) || (s.phone && s.phone.includes(q));
-    return matchesClass && matchesFee && matchesSearch;
+    return matchesFee && matchesSearch;
   });
 
+  const drilldownBatch = useMemo(
+    () => assignedBatches.find((b) => b.id === drilldownBatchId) || null,
+    [assignedBatches, drilldownBatchId]
+  );
+
+  const drilldownBatchStudents = useMemo(() => {
+    if (!drilldownBatch) return [];
+    const ids = new Set(drilldownBatch.student_ids);
+    return assignedStudents.filter((s) => ids.has(s.id));
+  }, [drilldownBatch, assignedStudents]);
+
+  const targetOptions = useMemo(() => {
+    const names = assignedBatches.map((b) => b.name);
+    return Array.from(new Set([...names, ...assignedClasses, 'All']));
+  }, [assignedBatches, assignedClasses]);
+
   const quickCards = [
+    {
+      id: 'batches',
+      title: 'My Assigned Batches',
+      subtitle:
+        assignedBatches.length > 0
+          ? `${assignedBatches.length} ${assignedBatches.length === 1 ? 'batch' : 'batches'} assigned`
+          : `${assignedClasses.join(', ')} classes`,
+      icon: Layers,
+      iconBg: '#f3e8ff',
+      iconColor: '#7e22ce',
+      cardBg: '#faf5ff',
+      borderColor: '#e9d5ff',
+      action: () => {
+        setDrilldownBatchId(null);
+        setActiveModal('batches');
+      },
+    },
     {
       id: 'syllabus',
       title: 'Chapter Unlocker',
@@ -712,10 +798,10 @@ export const TeacherDashboardScreen: React.FC = () => {
       title: 'Enter Test Marks',
       subtitle: `${examName} (Out of ${examTotalMarks})`,
       icon: Award,
-      iconBg: '#f3e8ff',
-      iconColor: '#9333ea',
-      cardBg: '#faf5ff',
-      borderColor: '#e9d5ff',
+      iconBg: '#fef3c7',
+      iconColor: '#d97706',
+      cardBg: '#fffbeb',
+      borderColor: '#fde68a',
       action: () => setActiveModal('marks'),
     },
     {
@@ -742,10 +828,12 @@ export const TeacherDashboardScreen: React.FC = () => {
     },
   ];
 
+  const bottomPadding = Math.max(insets.bottom, 12);
+
   return (
     <View style={styles.screen}>
       <ScrollView
-        contentContainerStyle={styles.scrollContent}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: 88 + bottomPadding }]}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -757,7 +845,12 @@ export const TeacherDashboardScreen: React.FC = () => {
         }
       >
         {/* Top Hero Header */}
-        <View style={styles.heroHeader}>
+        <View
+          style={[
+            styles.heroHeader,
+            { paddingTop: Math.max(insets.top, 16) + 12 },
+          ]}
+        >
           <View style={styles.heroTopRow}>
             <View style={{ flex: 1 }}>
               <View style={styles.facultyBadge}>
@@ -784,17 +877,26 @@ export const TeacherDashboardScreen: React.FC = () => {
             </View>
           </View>
 
-          <View style={styles.batchBanner}>
-            <View>
+          <TouchableOpacity
+            activeOpacity={0.85}
+            onPress={() => {
+              setDrilldownBatchId(null);
+              setActiveModal('batches');
+            }}
+            style={styles.batchBanner}
+          >
+            <View style={{ flex: 1, paddingRight: 8 }}>
               <Text style={styles.batchBannerLabel}>ASSIGNED BATCHES</Text>
-              <Text style={styles.batchBannerValue}>
-                {teacherSubject} ({assignedClasses.join(' • ')})
+              <Text style={styles.batchBannerValue} numberOfLines={1}>
+                {assignedBatches.length > 0
+                  ? assignedBatches.map((b) => `${b.name} (${b.student_ids.length})`).join(' • ')
+                  : `${teacherSubject} (${assignedClasses.join(' • ')})`}
               </Text>
             </View>
             <View style={styles.studentCountPill}>
               <Text style={styles.studentCountText}>{assignedStudents.length} Students</Text>
             </View>
-          </View>
+          </TouchableOpacity>
         </View>
 
         {/* Classroom Controls Grid */}
@@ -838,7 +940,9 @@ export const TeacherDashboardScreen: React.FC = () => {
             <View style={styles.rosterShortcutTop}>
               <View>
                 <Text style={styles.rosterShortcutTitle}>
-                  {teacherSubject.toUpperCase()} BATCH ROSTER
+                  {assignedBatches.length > 0
+                    ? `MY BATCHES (${assignedBatches.length})`
+                    : `${teacherSubject.toUpperCase()} BATCH ROSTER`}
                 </Text>
                 <Text style={styles.rosterShortcutSub}>
                   {paidCount} Paid • {unpaidStudents.length} Unpaid ({currentMonthLabel})
@@ -884,7 +988,7 @@ export const TeacherDashboardScreen: React.FC = () => {
       </ScrollView>
 
       {/* Bottom 5-Tab Bar */}
-      <View style={styles.bottomBar}>
+      <View style={[styles.bottomBar, { paddingBottom: bottomPadding }]}>
         <TouchableOpacity onPress={closeActiveModal} style={styles.bottomTab}>
           <Home size={19} color={!activeModal ? '#059669' : '#94a3b8'} />
           <Text style={[styles.bottomLabel, !activeModal && styles.bottomLabelActive]}>Home</Text>
@@ -935,13 +1039,15 @@ export const TeacherDashboardScreen: React.FC = () => {
         onRequestClose={closeActiveModal}
       >
         <View style={styles.modalBackdrop}>
-          <View style={styles.modalSheet}>
+          <View style={[styles.modalSheet, { paddingBottom: bottomPadding + 10 }]}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>
+                {activeModal === 'batches' &&
+                  (drilldownBatch ? drilldownBatch.name : `My Assigned Batches (${assignedBatches.length})`)}
                 {activeModal === 'syllabus' && `${teacherSubject} Chapter Unlocker`}
                 {activeModal === 'attendance' && "Today's Attendance"}
                 {activeModal === 'students' &&
-                  (selectedStudentProfile ? 'Student Profile' : `${teacherSubject} Student Profiles`)}
+                  (selectedStudentProfile ? 'Student Profile' : 'Student Profiles')}
                 {activeModal === 'notes' &&
                   (editingMaterialId ? 'Edit Class Notes' : `Upload ${teacherSubject} Notes`)}
                 {activeModal === 'marks' && `Grade & Rank: ${teacherSubject}`}
@@ -954,6 +1060,91 @@ export const TeacherDashboardScreen: React.FC = () => {
             </View>
 
             <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
+              {/* 0. MY ASSIGNED BATCHES */}
+              {activeModal === 'batches' && (
+                <View style={{ gap: 10 }}>
+                  {drilldownBatch ? (
+                    <>
+                      <View style={styles.infoBanner}>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.itemTitle}>{drilldownBatch.name}</Text>
+                          <Text style={styles.itemSub}>
+                            {drilldownBatchStudents.length} Students enrolled
+                          </Text>
+                        </View>
+                        <TouchableOpacity
+                          onPress={() => setDrilldownBatchId(null)}
+                          style={styles.blueSmallBtn}
+                        >
+                          <Text style={styles.blueSmallBtnText}>← All Batches</Text>
+                        </TouchableOpacity>
+                      </View>
+
+                      <View style={{ flexDirection: 'row', gap: 8 }}>
+                        <TouchableOpacity
+                          onPress={() => {
+                            setSelectedBatchId(drilldownBatch.id);
+                            setActiveModal('attendance');
+                          }}
+                          style={[styles.emeraldBtn, { flex: 1 }]}
+                        >
+                          <Text style={styles.primaryBtnText}>Mark Attendance</Text>
+                        </TouchableOpacity>
+                        <TouchableOpacity
+                          onPress={() => {
+                            setSelectedBatchId(drilldownBatch.id);
+                            setActiveModal('marks');
+                          }}
+                          style={[styles.purpleBtn, { flex: 1 }]}
+                        >
+                          <Text style={styles.primaryBtnText}>Enter Marks</Text>
+                        </TouchableOpacity>
+                      </View>
+
+                      {drilldownBatchStudents.length === 0 ? (
+                        <Text style={styles.emptyText}>No students in this batch yet.</Text>
+                      ) : (
+                        drilldownBatchStudents.map((st) => (
+                          <TouchableOpacity
+                            key={st.id}
+                            onPress={() => openFullStudentProfile(st)}
+                            style={styles.listCard}
+                          >
+                            <View>
+                              <Text style={styles.itemTitle}>{st.name}</Text>
+                              <Text style={styles.itemSub}>
+                                {st.phone} • Attendance: {st.attendance_rate ?? 100}%
+                              </Text>
+                            </View>
+                            <ChevronRight size={16} color="#94a3b8" />
+                          </TouchableOpacity>
+                        ))
+                      )}
+                    </>
+                  ) : assignedBatches.length === 0 ? (
+                    <Text style={styles.emptyText}>
+                      No custom batches assigned to you yet. Ask the institute director to assign a batch.
+                    </Text>
+                  ) : (
+                    assignedBatches.map((batch) => (
+                      <TouchableOpacity
+                        key={batch.id}
+                        onPress={() => setDrilldownBatchId(batch.id)}
+                        style={styles.listCard}
+                      >
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.itemTitle}>{batch.name}</Text>
+                          <Text style={styles.itemSub}>
+                            {batch.student_ids.length} Students • Tap to open batch
+                          </Text>
+                        </View>
+                        <ChevronRight size={18} color="#7e22ce" />
+                      </TouchableOpacity>
+                    ))
+                  )}
+                </View>
+              )}
+
               {/* 1. SYLLABUS UNLOCKER */}
               {activeModal === 'syllabus' && (
                 <View style={{ gap: 10 }}>
@@ -962,7 +1153,12 @@ export const TeacherDashboardScreen: React.FC = () => {
                       <Text style={styles.itemTitle}>
                         {teacherSubject} ({dbMaterials.length} Chapters)
                       </Text>
-                      <Text style={styles.itemSub}>Assigned: {assignedClasses.join(', ')}</Text>
+                      <Text style={styles.itemSub}>
+                        Batches:{' '}
+                        {assignedBatches.length > 0
+                          ? assignedBatches.map((b) => b.name).join(', ')
+                          : assignedClasses.join(', ')}
+                      </Text>
                     </View>
                     <TouchableOpacity
                       onPress={() => {
@@ -976,7 +1172,7 @@ export const TeacherDashboardScreen: React.FC = () => {
                   </View>
 
                   <View style={styles.chipRow}>
-                    {['ALL', ...assignedClasses, 'All'].map((cls) => (
+                    {['ALL', ...targetOptions].map((cls) => (
                       <TouchableOpacity
                         key={cls}
                         onPress={() => setClassFilter(cls)}
@@ -992,7 +1188,7 @@ export const TeacherDashboardScreen: React.FC = () => {
                   </View>
 
                   {filteredMaterials.length === 0 ? (
-                    <Text style={styles.emptyText}>No notes found for this class filter.</Text>
+                    <Text style={styles.emptyText}>No notes found for this filter.</Text>
                   ) : (
                     filteredMaterials.map((chap, idx) => {
                       const unlocked = chap.is_unlocked !== false;
@@ -1003,7 +1199,7 @@ export const TeacherDashboardScreen: React.FC = () => {
                               Ch {idx + 1}: {chap.chapter_title}
                             </Text>
                             <Text style={styles.itemSub}>
-                              {chap.page_count || 'Study Notes'} • {chap.target_class || 'All'} Class
+                              {chap.page_count || 'Study Notes'} • {chap.target_class || 'All'}
                             </Text>
                           </View>
 
@@ -1055,21 +1251,34 @@ export const TeacherDashboardScreen: React.FC = () => {
               {/* 2. ATTENDANCE */}
               {activeModal === 'attendance' && (
                 <View style={{ gap: 10 }}>
-                  {assignedClasses.length > 1 && (
+                  {assignedBatches.length > 0 && (
                     <View style={styles.chipRow}>
-                      {['ALL', ...assignedClasses].map((cls) => (
+                      <TouchableOpacity
+                        onPress={() => setSelectedBatchId('ALL')}
+                        style={[styles.chip, selectedBatchId === 'ALL' && styles.chipActive]}
+                      >
+                        <Text
+                          style={[
+                            styles.chipText,
+                            selectedBatchId === 'ALL' && styles.chipTextActive,
+                          ]}
+                        >
+                          All Assigned ({assignedStudents.length})
+                        </Text>
+                      </TouchableOpacity>
+                      {assignedBatches.map((b) => (
                         <TouchableOpacity
-                          key={cls}
-                          onPress={() => setBatchClassFilter(cls)}
-                          style={[styles.chip, batchClassFilter === cls && styles.chipActive]}
+                          key={b.id}
+                          onPress={() => setSelectedBatchId(b.id)}
+                          style={[styles.chip, selectedBatchId === b.id && styles.chipActive]}
                         >
                           <Text
                             style={[
                               styles.chipText,
-                              batchClassFilter === cls && styles.chipTextActive,
+                              selectedBatchId === b.id && styles.chipTextActive,
                             ]}
                           >
-                            {cls === 'ALL' ? 'All Assigned' : `${cls} Class`}
+                            {b.name} ({b.student_ids.length})
                           </Text>
                         </TouchableOpacity>
                       ))}
@@ -1223,6 +1432,40 @@ export const TeacherDashboardScreen: React.FC = () => {
                     </View>
                   ) : (
                     <View style={{ gap: 10 }}>
+                      {assignedBatches.length > 0 && (
+                        <View style={styles.chipRow}>
+                          <TouchableOpacity
+                            onPress={() => setSelectedBatchId('ALL')}
+                            style={[styles.chip, selectedBatchId === 'ALL' && styles.chipActive]}
+                          >
+                            <Text
+                              style={[
+                                styles.chipText,
+                                selectedBatchId === 'ALL' && styles.chipTextActive,
+                              ]}
+                            >
+                              All Batches
+                            </Text>
+                          </TouchableOpacity>
+                          {assignedBatches.map((b) => (
+                            <TouchableOpacity
+                              key={b.id}
+                              onPress={() => setSelectedBatchId(b.id)}
+                              style={[styles.chip, selectedBatchId === b.id && styles.chipActive]}
+                            >
+                              <Text
+                                style={[
+                                  styles.chipText,
+                                  selectedBatchId === b.id && styles.chipTextActive,
+                                ]}
+                              >
+                                {b.name}
+                              </Text>
+                            </TouchableOpacity>
+                          ))}
+                        </View>
+                      )}
+
                       <View style={styles.chipRow}>
                         {(['ALL', 'PAID', 'UNPAID'] as const).map((f) => (
                           <TouchableOpacity
@@ -1237,7 +1480,7 @@ export const TeacherDashboardScreen: React.FC = () => {
                               ]}
                             >
                               {f === 'ALL'
-                                ? `All (${assignedStudents.length})`
+                                ? `All (${visibleStudents.length})`
                                 : f === 'PAID'
                                 ? `Paid (${paidCount})`
                                 : `Unpaid (${unpaidStudents.length})`}
@@ -1305,9 +1548,9 @@ export const TeacherDashboardScreen: React.FC = () => {
                     </TouchableOpacity>
                   )}
 
-                  <Text style={styles.miniLabel}>Target Class</Text>
+                  <Text style={styles.miniLabel}>Target Batch / Class</Text>
                   <View style={styles.chipRow}>
-                    {[...assignedClasses, 'All'].map((cls) => (
+                    {targetOptions.map((cls) => (
                       <TouchableOpacity
                         key={cls}
                         onPress={() => setTargetClass(cls)}
@@ -1316,7 +1559,7 @@ export const TeacherDashboardScreen: React.FC = () => {
                         <Text
                           style={[styles.chipText, targetClass === cls && styles.chipTextActive]}
                         >
-                          {cls === 'All' ? 'All Classes' : `${cls} Class`}
+                          {cls === 'All' ? 'All Classes' : cls}
                         </Text>
                       </TouchableOpacity>
                     ))}
@@ -1364,6 +1607,40 @@ export const TeacherDashboardScreen: React.FC = () => {
               {/* 5. ENTER TEST MARKS */}
               {activeModal === 'marks' && (
                 <View style={{ gap: 10 }}>
+                  {assignedBatches.length > 0 && (
+                    <View style={styles.chipRow}>
+                      <TouchableOpacity
+                        onPress={() => setSelectedBatchId('ALL')}
+                        style={[styles.chip, selectedBatchId === 'ALL' && styles.chipActive]}
+                      >
+                        <Text
+                          style={[
+                            styles.chipText,
+                            selectedBatchId === 'ALL' && styles.chipTextActive,
+                          ]}
+                        >
+                          All Assigned
+                        </Text>
+                      </TouchableOpacity>
+                      {assignedBatches.map((b) => (
+                        <TouchableOpacity
+                          key={b.id}
+                          onPress={() => setSelectedBatchId(b.id)}
+                          style={[styles.chip, selectedBatchId === b.id && styles.chipActive]}
+                        >
+                          <Text
+                            style={[
+                              styles.chipText,
+                              selectedBatchId === b.id && styles.chipTextActive,
+                            ]}
+                          >
+                            {b.name}
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  )}
+
                   <TextInput
                     value={examName}
                     onChangeText={setExamName}
@@ -1465,7 +1742,10 @@ export const TeacherDashboardScreen: React.FC = () => {
                     <Text style={styles.itemTitle}>{teacherName}</Text>
                     <Text style={styles.itemSub}>Phone: {teacherPhone}</Text>
                     <Text style={styles.itemSub}>
-                      Subject: {teacherSubject} • Classes: {assignedClasses.join(', ')}
+                      Subject: {teacherSubject} • Batches:{' '}
+                      {assignedBatches.length > 0
+                        ? assignedBatches.map((b) => b.name).join(', ')
+                        : assignedClasses.join(', ')}
                     </Text>
                   </View>
 
