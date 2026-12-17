@@ -31,9 +31,11 @@ import {
   Check,
   Search,
   KeyRound,
+  MessageSquare,
 } from 'lucide-react-native';
 import { useAuth } from '../context/AuthContext';
 import { supabase } from '../services/supabase';
+import { OwnerChatMonitorScreen } from './owner/OwnerChatMonitorScreen';
 
 type OwnerModal = 'fees' | 'teachers' | 'students' | 'notices' | 'settings' | 'directory' | null;
 
@@ -109,6 +111,7 @@ export const OwnerDashboardScreen: React.FC = () => {
   const instituteId = currentUser?.institute_id || 'inst_demo_01';
 
   const [activeModal, setActiveModal] = useState<OwnerModal>(null);
+  const [showChatMonitor, setShowChatMonitor] = useState<boolean>(false);
   const [students, setStudents] = useState<StudentProfile[]>([]);
   const [feePayments, setFeePayments] = useState<FeePaymentRecord[]>([]);
   const [teachers, setTeachers] = useState<TeacherProfile[]>([]);
@@ -762,6 +765,17 @@ export const OwnerDashboardScreen: React.FC = () => {
       },
     },
     {
+      id: 'chat-monitor',
+      title: 'Chat Monitor & Cleanup',
+      subtitle: 'Audit chats & delete old media',
+      icon: MessageSquare,
+      iconBg: '#ffe4e6',
+      iconColor: '#e11d48',
+      cardBg: '#fff1f2',
+      borderColor: '#fecdd3',
+      action: () => setShowChatMonitor(true),
+    },
+    {
       id: 'settings',
       title: 'Institute & PIN',
       subtitle: 'Name & Change Owner PIN',
@@ -773,6 +787,10 @@ export const OwnerDashboardScreen: React.FC = () => {
       action: () => setActiveModal('settings'),
     },
   ];
+
+  if (showChatMonitor) {
+    return <OwnerChatMonitorScreen onBack={() => setShowChatMonitor(false)} />;
+  }
 
   return (
     <View style={styles.screen}>

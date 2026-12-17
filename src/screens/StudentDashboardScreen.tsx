@@ -18,6 +18,7 @@ import {
   FileText,
   Home,
   LogOut,
+  MessageSquare,
   User as UserIcon,
 } from 'lucide-react-native';
 import { useAuth } from '../context/AuthContext';
@@ -40,6 +41,7 @@ import {
   StudentTestResultItem,
 } from './student/StudentResultsScreen';
 import { StudentProfileScreen } from './student/StudentProfileScreen';
+import { StudentChatInboxScreen } from './student/StudentChatInboxScreen';
 
 type StudentRoute =
   | 'home'
@@ -48,7 +50,8 @@ type StudentRoute =
   | 'fees'
   | 'assignment'
   | 'results'
-  | 'profile';
+  | 'profile'
+  | 'chat';
 
 interface NoticeItem {
   id: string;
@@ -302,6 +305,10 @@ export const StudentDashboardScreen: React.FC = () => {
     );
   }
 
+  if (route === 'chat') {
+    return <StudentChatInboxScreen onBack={goHome} />;
+  }
+
   const quickCards = [
     {
       id: 'library',
@@ -360,6 +367,17 @@ export const StudentDashboardScreen: React.FC = () => {
       cardBg: '#faf5ff',
       borderColor: '#e9d5ff',
       action: () => setRoute('results'),
+    },
+    {
+      id: 'chat',
+      title: 'Teacher Chat',
+      subtitle: 'Doubts & Photo Notes',
+      icon: MessageSquare,
+      iconBg: '#e0f2fe',
+      iconColor: '#0284c7',
+      cardBg: '#f0f9ff',
+      borderColor: '#bae6fd',
+      action: () => setRoute('chat'),
     },
     {
       id: 'profile',

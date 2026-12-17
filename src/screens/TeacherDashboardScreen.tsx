@@ -18,6 +18,7 @@ import {
   Home,
   Layers,
   LogOut,
+  MessageSquare,
   User as UserIcon,
   UserCheck,
   Users,
@@ -42,6 +43,7 @@ import {
 import { TeacherMarksScreen } from './teacher/TeacherMarksScreen';
 import { TeacherFeesScreen } from './teacher/TeacherFeesScreen';
 import { TeacherProfileScreen } from './teacher/TeacherProfileScreen';
+import { TeacherChatInboxScreen } from './teacher/TeacherChatInboxScreen';
 
 type TeacherRoute =
   | 'home'
@@ -52,7 +54,8 @@ type TeacherRoute =
   | 'students'
   | 'marks'
   | 'fees'
-  | 'profile';
+  | 'profile'
+  | 'chat';
 
 export const TeacherDashboardScreen: React.FC = () => {
   const insets = useSafeAreaInsets();
@@ -409,6 +412,10 @@ export const TeacherDashboardScreen: React.FC = () => {
     );
   }
 
+  if (route === 'chat') {
+    return <TeacherChatInboxScreen onBack={goHome} />;
+  }
+
   const quickCards = [
     {
       id: 'batches',
@@ -501,6 +508,17 @@ export const TeacherDashboardScreen: React.FC = () => {
       cardBg: '#fff1f2',
       borderColor: '#fecdd3',
       action: () => setRoute('fees'),
+    },
+    {
+      id: 'chat',
+      title: 'Student Chat',
+      subtitle: 'Doubts & Photo Notes',
+      icon: MessageSquare,
+      iconBg: '#e0f2fe',
+      iconColor: '#0284c7',
+      cardBg: '#f0f9ff',
+      borderColor: '#bae6fd',
+      action: () => setRoute('chat'),
     },
     {
       id: 'profile',
