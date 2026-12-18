@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   RefreshControl,
@@ -27,6 +27,46 @@ export interface StudentChatInboxScreenProps {
   onBack: () => void;
 }
 
+function formatInboxTime(iso?: string | null): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString('en-IN', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) {
+    return 'Yesterday';
+  }
+
+  return date.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+  });
+}
+
+function parseTimestamp(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function hasRealMessage(thread?: ChatThreadRow): boolean {
+  return Boolean(thread?.last_message && thread.last_message.trim().length > 0);
+}
+
+function getThreadSortTime(thread?: ChatThreadRow): number {
+  if (!hasRealMessage(thread)) return 0;
+  return parseTimestamp(thread?.last_message_at);
+}
+
 export const StudentChatInboxScreen: React.FC<StudentChatInboxScreenProps> = ({
   onBack,
 }) => {
@@ -36,6 +76,7 @@ export const StudentChatInboxScreen: React.FC<StudentChatInboxScreenProps> = ({
 
   const [teachers, setTeachers] = useState<ChatUserSummary[]>([]);
   const [threadsByTeacher, setThreadsByTeacher] = useState<Record<string, ChatThreadRow>>({});
+  const [unreadByThread, setUnreadByThread] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
   const [activeTeacher, setActiveTeacher] = useState<ChatUserSummary | null>(null);
@@ -90,13 +131,50 @@ export const StudentChatInboxScreen: React.FC<StudentChatInboxScreenProps> = ({
             };
           });
 
-        setTeachers(normalizedTeachers);
-
+        const threadList = (threadRows as ChatThreadRow[] | null) || [];
         const map: Record<string, ChatThreadRow> = {};
-        (threadRows as ChatThreadRow[] | null)?.forEach((t) => {
+        const threadIds: string[] = [];
+
+        threadList.forEach((t) => {
           map[t.teacher_id] = t;
+          threadIds.push(t.id);
         });
         setThreadsByTeacher(map);
+
+        const sorted = [...normalizedTeachers].sort((a, b) => {
+          const timeA = getThreadSortTime(map[a.id]);
+          const timeB = getThreadSortTime(map[b.id]);
+
+          if (timeA && timeB) return timeB - timeA;
+          if (timeA) return -1;
+          if (timeB) return 1;
+
+          return (a.name || '').localeCompare(b.name || '', undefined, {
+            sensitivity: 'base',
+          });
+        });
+
+        setTeachers(sorted);
+
+        if (threadIds.length > 0) {
+          const { data: unreadRows, error: unreadErr } = await supabase
+            .from('chat_messages')
+            .select('thread_id')
+            .eq('institute_id', instituteId)
+            .in('thread_id', threadIds)
+            .neq('sender_id', currentUser.id)
+            .eq('is_read', false);
+
+          if (!unreadErr && unreadRows) {
+            const counts: Record<string, number> = {};
+            unreadRows.forEach((row: { thread_id: string }) => {
+              counts[row.thread_id] = (counts[row.thread_id] || 0) + 1;
+            });
+            setUnreadByThread(counts);
+          }
+        } else {
+          setUnreadByThread({});
+        }
       } catch (err: any) {
         console.error('Error loading student chat inbox:', err?.message || err);
         setTeachers([]);
@@ -108,6 +186,21 @@ export const StudentChatInboxScreen: React.FC<StudentChatInboxScreenProps> = ({
     [currentUser?.id, instituteId]
   );
 
+  const sortedTeachers = useMemo(() => {
+    return [...teachers].sort((a, b) => {
+      const timeA = getThreadSortTime(threadsByTeacher[a.id]);
+      const timeB = getThreadSortTime(threadsByTeacher[b.id]);
+
+      if (timeA && timeB) return timeB - timeA;
+      if (timeA) return -1;
+      if (timeB) return 1;
+
+      return (a.name || '').localeCompare(b.name || '', undefined, {
+        sensitivity: 'base',
+      });
+    });
+  }, [teachers, threadsByTeacher]);
+
   useEffect(() => {
     loadInboxData(false);
   }, [loadInboxData]);
@@ -115,7 +208,7 @@ export const StudentChatInboxScreen: React.FC<StudentChatInboxScreenProps> = ({
   useEffect(() => {
     if (!currentUser?.id || !instituteId) return;
     const channel = supabase
-      .channel(`student_threads_${currentUser.id}`)
+      .channel(`student_inbox_${currentUser.id}`)
       .on(
         'postgres_changes',
         {
@@ -125,7 +218,19 @@ export const StudentChatInboxScreen: React.FC<StudentChatInboxScreenProps> = ({
           filter: `student_id=eq.${currentUser.id}`,
         },
         () => {
-          loadInboxData(false);
+          void loadInboxData(false);
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'chat_messages',
+          filter: `institute_id=eq.${instituteId}`,
+        },
+        () => {
+          void loadInboxData(false);
         }
       )
       .subscribe();
@@ -146,7 +251,7 @@ export const StudentChatInboxScreen: React.FC<StudentChatInboxScreenProps> = ({
         initialThreadId={existingThread?.id}
         onBack={() => {
           setActiveTeacher(null);
-          loadInboxData(false);
+          void loadInboxData(false);
         }}
       />
     );
@@ -177,15 +282,18 @@ export const StudentChatInboxScreen: React.FC<StudentChatInboxScreenProps> = ({
       >
         {loading ? (
           <ActivityIndicator size="small" color="#2563eb" style={{ marginVertical: 24 }} />
-        ) : teachers.length === 0 ? (
+        ) : sortedTeachers.length === 0 ? (
           <View style={styles.emptyCard}>
             <Text style={styles.emptyText}>No teachers available in your institute yet.</Text>
           </View>
         ) : (
-          teachers.map((teacher) => {
+          sortedTeachers.map((teacher) => {
             const thread = threadsByTeacher[teacher.id];
-            const subtitle = thread?.last_message
-              ? thread.last_message
+            const showMeta = hasRealMessage(thread);
+            const unreadCount = thread ? unreadByThread[thread.id] || 0 : 0;
+            const timeLabel = showMeta ? formatInboxTime(thread?.last_message_at) : '';
+            const subtitle = showMeta
+              ? thread!.last_message!
               : Array.isArray(teacher.subjects) && teacher.subjects.length > 0
               ? `Teacher • ${teacher.subjects.join(', ')}`
               : 'Tap to start chat';
@@ -205,15 +313,34 @@ export const StudentChatInboxScreen: React.FC<StudentChatInboxScreenProps> = ({
 
                 <View style={{ flex: 1 }}>
                   <View style={styles.nameRow}>
-                    <Text style={styles.nameText}>{teacher.name || 'Teacher'}</Text>
+                    <Text style={styles.nameText} numberOfLines={1}>
+                      {teacher.name || 'Teacher'}
+                    </Text>
                     <UserCheck size={13} color="#2563eb" />
+                    {unreadCount > 0 ? (
+                      <View style={styles.unreadBadge}>
+                        <Text style={styles.unreadText}>
+                          {unreadCount > 99 ? '99+' : unreadCount}
+                        </Text>
+                      </View>
+                    ) : null}
                   </View>
-                  <Text style={styles.previewText} numberOfLines={1}>
+                  <Text
+                    style={[styles.previewText, unreadCount > 0 && styles.previewTextUnread]}
+                    numberOfLines={1}
+                  >
                     {subtitle}
                   </Text>
                 </View>
 
-                <MessageSquare size={16} color="#64748b" />
+                <View style={styles.rightCol}>
+                  {timeLabel ? (
+                    <Text style={[styles.timeText, unreadCount > 0 && styles.timeTextUnread]}>
+                      {timeLabel}
+                    </Text>
+                  ) : null}
+                  <MessageSquare size={15} color={unreadCount > 0 ? '#16a34a' : '#64748b'} />
+                </View>
               </TouchableOpacity>
             );
           })
@@ -268,8 +395,23 @@ const styles = StyleSheet.create({
   },
   avatarText: { color: '#1d4ed8', fontWeight: '800', fontSize: 15 },
   nameRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
-  nameText: { fontSize: 14, fontWeight: '700', color: '#0f172a' },
+  nameText: { fontSize: 14, fontWeight: '700', color: '#0f172a', flexShrink: 1 },
+  unreadBadge: {
+    minWidth: 20,
+    height: 20,
+    borderRadius: 10,
+    paddingHorizontal: 6,
+    backgroundColor: '#16a34a',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 2,
+  },
+  unreadText: { color: '#ffffff', fontSize: 10, fontWeight: '800' },
   previewText: { fontSize: 12, color: '#64748b', marginTop: 2 },
+  previewTextUnread: { color: '#0f172a', fontWeight: '600' },
+  rightCol: { alignItems: 'flex-end', gap: 4 },
+  timeText: { fontSize: 10, color: '#64748b', fontWeight: '500' },
+  timeTextUnread: { color: '#16a34a', fontWeight: '700' },
   emptyCard: {
     backgroundColor: '#ffffff',
     borderRadius: 14,

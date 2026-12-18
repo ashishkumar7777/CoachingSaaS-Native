@@ -16,7 +16,7 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
-import { ArrowLeft, ImagePlus, Send, X } from 'lucide-react-native';
+import { ArrowLeft, Check, CheckCheck, ImagePlus, Send, X } from 'lucide-react-native';
 import { supabase } from '../../services/supabase';
 
 export interface ChatUserSummary {
@@ -36,6 +36,8 @@ export interface ChatMessageItem {
   body?: string | null;
   image_url?: string | null;
   image_path?: string | null;
+  is_read?: boolean;
+  read_at?: string | null;
   created_at: string;
 }
 
@@ -59,6 +61,27 @@ function base64ToUint8Array(base64: string): Uint8Array {
     bytes[i] = binary.charCodeAt(i);
   }
   return bytes;
+}
+
+function formatMessageDateTime(iso?: string): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+
+  const timeStr = date.toLocaleTimeString('en-IN', {
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+  const now = new Date();
+  const isToday = date.toDateString() === now.toDateString();
+  if (isToday) return timeStr;
+
+  const dateStr = date.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+  });
+  return `${dateStr}, ${timeStr}`;
 }
 
 export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
@@ -87,6 +110,36 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
   const studentId = currentUserRole === 'student' ? currentUserId : peerUser.id;
   const teacherId = currentUserRole === 'teacher' ? currentUserId : peerUser.id;
 
+  const markIncomingMessagesAsRead = useCallback(
+    async (activeThreadId: string) => {
+      if (!activeThreadId || !currentUserId || !instituteId) return;
+      const nowIso = new Date().toISOString();
+
+      try {
+        const { error } = await supabase
+          .from('chat_messages')
+          .update({ is_read: true, read_at: nowIso })
+          .eq('institute_id', instituteId)
+          .eq('thread_id', activeThreadId)
+          .neq('sender_id', currentUserId)
+          .eq('is_read', false);
+
+        if (!error) {
+          setMessages((prev) =>
+            prev.map((msg) =>
+              msg.sender_id !== currentUserId && !msg.is_read
+                ? { ...msg, is_read: true, read_at: nowIso }
+                : msg
+            )
+          );
+        }
+      } catch (err: any) {
+        console.error('Failed to mark messages read:', err?.message);
+      }
+    },
+    [currentUserId, instituteId]
+  );
+
   const ensureThreadAndLoadMessages = useCallback(async () => {
     if (!instituteId || !currentUserId || !peerUser?.id) return;
     setLoading(true);
@@ -102,22 +155,7 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
           .eq('teacher_id', teacherId)
           .maybeSingle();
 
-        if (existing?.id) {
-          activeId = existing.id;
-        } else {
-          const { data: created, error: createErr } = await supabase
-            .from('chat_threads')
-            .insert({
-              institute_id: instituteId,
-              student_id: studentId,
-              teacher_id: teacherId,
-            })
-            .select('id')
-            .single();
-
-          if (createErr) throw createErr;
-          activeId = created.id;
-        }
+        activeId = existing?.id || null;
         setThreadId(activeId);
       }
 
@@ -133,13 +171,25 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
         if (!msgErr && msgRows) {
           setMessages(msgRows as ChatMessageItem[]);
         }
+
+        await markIncomingMessagesAsRead(activeId);
+      } else {
+        setMessages([]);
       }
     } catch (err: any) {
       console.error('Error initializing chat room:', err?.message);
     } finally {
       setLoading(false);
     }
-  }, [instituteId, currentUserId, peerUser?.id, studentId, teacherId, threadId]);
+  }, [
+    instituteId,
+    currentUserId,
+    peerUser?.id,
+    studentId,
+    teacherId,
+    threadId,
+    markIncomingMessagesAsRead,
+  ]);
 
   useEffect(() => {
     ensureThreadAndLoadMessages();
@@ -164,6 +214,25 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
             if (prev.some((m) => m.id === incoming.id)) return prev;
             return [...prev, incoming];
           });
+
+          if (incoming.sender_id !== currentUserId) {
+            void markIncomingMessagesAsRead(threadId);
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: 'UPDATE',
+          schema: 'public',
+          table: 'chat_messages',
+          filter: `thread_id=eq.${threadId}`,
+        },
+        (payload) => {
+          const updated = payload.new as ChatMessageItem;
+          setMessages((prev) =>
+            prev.map((msg) => (msg.id === updated.id ? { ...msg, ...updated } : msg))
+          );
         }
       )
       .subscribe();
@@ -171,14 +240,14 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [threadId]);
+  }, [threadId, currentUserId, markIncomingMessagesAsRead]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
       scrollRef.current?.scrollToEnd?.({ animated: true });
     }, 80);
     return () => clearTimeout(timer);
-  }, [messages.length]);
+  }, [messages.length, loading]);
 
   const handlePickPhoto = async () => {
     if (sending) return;
@@ -199,7 +268,6 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
       if (result.canceled || !result.assets?.length) return;
       const asset = result.assets[0];
 
-      // Picture-only guard: reject non-image MIME types if present
       if (asset.mimeType && !ALLOWED_IMAGE_MIMES.includes(asset.mimeType.toLowerCase())) {
         Alert.alert(
           'Pictures Only',
@@ -208,7 +276,6 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
         return;
       }
 
-      // Client-side resize & compression before upload to protect storage/bandwidth
       const manipulated = await ImageManipulator.manipulateAsync(
         asset.uri,
         [{ resize: { width: 1080 } }],
@@ -244,18 +311,54 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
   };
 
   const handleSend = async () => {
-    if (sending || !threadId) return;
+    if (sending) return;
     const cleanText = draftText.trim().slice(0, 1000);
     if (!cleanText && !selectedImage) return;
 
     setSending(true);
     try {
+      const nowIso = new Date().toISOString();
+      const previewText = cleanText || '📷 Photo';
+
+      let activeThreadId = threadId;
+      if (!activeThreadId) {
+        const { data: existing } = await supabase
+          .from('chat_threads')
+          .select('id')
+          .eq('institute_id', instituteId)
+          .eq('student_id', studentId)
+          .eq('teacher_id', teacherId)
+          .maybeSingle();
+
+        if (existing?.id) {
+          activeThreadId = existing.id;
+        } else {
+          const { data: created, error: createErr } = await supabase
+            .from('chat_threads')
+            .insert({
+              institute_id: instituteId,
+              student_id: studentId,
+              teacher_id: teacherId,
+              last_message: previewText,
+              last_message_at: nowIso,
+            })
+            .select('id')
+            .single();
+
+          if (createErr) throw createErr;
+          activeThreadId = created.id;
+        }
+        setThreadId(activeThreadId);
+      }
+
+      if (!activeThreadId) return;
+
       let uploadedUrl: string | null = null;
       let uploadedPath: string | null = null;
 
       if (selectedImage) {
         const fileName = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}.jpg`;
-        const storagePath = `${instituteId}/${threadId}/${fileName}`;
+        const storagePath = `${instituteId}/${activeThreadId}/${fileName}`;
         const bytes = base64ToUint8Array(selectedImage.base64);
 
         const { error: uploadErr } = await supabase.storage
@@ -279,26 +382,27 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
         .from('chat_messages')
         .insert({
           institute_id: instituteId,
-          thread_id: threadId,
+          thread_id: activeThreadId,
           sender_id: currentUserId,
           sender_role: currentUserRole,
           body: cleanText || null,
           image_url: uploadedUrl,
           image_path: uploadedPath,
+          is_read: false,
+          read_at: null,
         })
         .select('*')
         .single();
 
       if (insertErr) throw insertErr;
 
-      const previewText = cleanText || '📷 Photo';
       await supabase
         .from('chat_threads')
         .update({
           last_message: previewText,
-          last_message_at: new Date().toISOString(),
+          last_message_at: nowIso,
         })
-        .eq('id', threadId)
+        .eq('id', activeThreadId)
         .eq('institute_id', instituteId);
 
       if (inserted) {
@@ -347,6 +451,7 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
           ref={scrollRef}
           contentContainerStyle={styles.messagesList}
           showsVerticalScrollIndicator={false}
+          onContentSizeChange={() => scrollRef.current?.scrollToEnd?.({ animated: false })}
         >
           {messages.length === 0 ? (
             <View style={styles.emptyBox}>
@@ -357,6 +462,8 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
           ) : (
             messages.map((msg) => {
               const isMine = msg.sender_id === currentUserId;
+              const isRead = Boolean(msg.is_read || msg.read_at);
+
               return (
                 <View
                   key={msg.id}
@@ -387,6 +494,30 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
                       {msg.body}
                     </Text>
                   ) : null}
+
+                  <View style={styles.metaRow}>
+                    <Text
+                      style={[
+                        styles.metaTime,
+                        isMine ? styles.myMetaTime : styles.peerMetaTime,
+                      ]}
+                    >
+                      {formatMessageDateTime(msg.created_at)}
+                    </Text>
+                    {isMine ? (
+                      isRead ? (
+                        <CheckCheck size={13} color="#38bdf8" strokeWidth={2.5} />
+                      ) : msg.id ? (
+                        <CheckCheck
+                          size={13}
+                          color="rgba(255, 255, 255, 0.72)"
+                          strokeWidth={2.2}
+                        />
+                      ) : (
+                        <Check size={12} color="rgba(255, 255, 255, 0.72)" strokeWidth={2.2} />
+                      )
+                    ) : null}
+                  </View>
                 </View>
               );
             })
@@ -510,7 +641,12 @@ const styles = StyleSheet.create({
   topTitle: { fontSize: 15, fontWeight: '800', color: '#0f172a' },
   topSub: { fontSize: 11, color: '#64748b', marginTop: 1 },
   centerLoader: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  messagesList: { padding: 16, gap: 10 },
+  messagesList: {
+    flexGrow: 1,
+    justifyContent: 'flex-end',
+    padding: 16,
+    gap: 10,
+  },
   emptyBox: {
     backgroundColor: '#ffffff',
     borderRadius: 14,
@@ -525,7 +661,7 @@ const styles = StyleSheet.create({
     maxWidth: '78%',
     borderRadius: 16,
     padding: 10,
-    gap: 6,
+    gap: 4,
   },
   myBubble: {
     alignSelf: 'flex-end',
@@ -546,6 +682,20 @@ const styles = StyleSheet.create({
   bubbleText: { fontSize: 13, lineHeight: 18 },
   myBubbleText: { color: '#ffffff' },
   peerBubbleText: { color: '#0f172a' },
+  metaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-end',
+    gap: 4,
+    marginTop: 1,
+  },
+  metaTime: {
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: '500',
+  },
+  myMetaTime: { color: 'rgba(255, 255, 255, 0.82)' },
+  peerMetaTime: { color: '#64748b' },
   previewBar: {
     flexDirection: 'row',
     alignItems: 'center',

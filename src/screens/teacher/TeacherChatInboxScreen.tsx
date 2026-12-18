@@ -1,15 +1,17 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Modal,
   RefreshControl,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ArrowLeft, MessageSquare } from 'lucide-react-native';
+import { ArrowLeft, MessageSquare, Plus, Search, X } from 'lucide-react-native';
 import { useAuth } from '../../context/AuthContext';
 import { supabase } from '../../services/supabase';
 import { ChatRoomScreen, ChatUserSummary } from '../chat/ChatRoomScreen';
@@ -27,24 +29,73 @@ export interface TeacherChatInboxScreenProps {
   onBack: () => void;
 }
 
+function formatInboxTime(iso?: string | null): string {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString('en-IN', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }
+
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (date.toDateString() === yesterday.toDateString()) {
+    return 'Yesterday';
+  }
+
+  return date.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+  });
+}
+
+function parseTimestamp(iso?: string | null): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+function hasRealMessage(thread?: { last_message?: string | null }): boolean {
+  return Boolean(thread?.last_message && thread.last_message.trim().length > 0);
+}
+
 export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
   onBack,
 }) => {
   const insets = useSafeAreaInsets();
   const { currentUser } = useAuth();
-  const instituteId = currentUser?.institute_id || 'inst_demo_01';
+  const instituteId = (currentUser?.institute_id || 'inst_demo_01').trim();
 
   const [threads, setThreads] = useState<TeacherThreadItem[]>([]);
+  const [unreadByThread, setUnreadByThread] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
+  const [inboxFilter, setInboxFilter] = useState<'all' | 'unread'>('all');
+
   const [activeStudent, setActiveStudent] = useState<{
-    threadId: string;
+    threadId?: string;
     student: ChatUserSummary;
   } | null>(null);
 
+  // New Chat Modal state
+  const [newChatVisible, setNewChatVisible] = useState<boolean>(false);
+  const [rosterStudents, setRosterStudents] = useState<ChatUserSummary[]>([]);
+  const [rosterLoading, setRosterLoading] = useState<boolean>(false);
+  const [studentQuery, setStudentQuery] = useState<string>('');
+  const [selectedClass, setSelectedClass] = useState<string>('All');
+
   const loadTeacherThreads = useCallback(
     async (showRefresh = false) => {
-      if (!currentUser?.id || !instituteId) return;
+      if (!currentUser?.id || !instituteId) {
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
       if (showRefresh) setRefreshing(true);
       else setLoading(true);
 
@@ -58,31 +109,66 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
 
         if (error || !threadRows || threadRows.length === 0) {
           setThreads([]);
+          setUnreadByThread({});
           return;
         }
 
-        const studentIds = Array.from(new Set(threadRows.map((t) => t.student_id)));
-        const { data: studentRows } = await supabase
-          .from('profiles')
-          .select('id, name, role, class_name')
-          .eq('institute_id', instituteId)
-          .in('id', studentIds);
+        const activeThreadRows = threadRows.filter((t) => hasRealMessage(t));
+        if (activeThreadRows.length === 0) {
+          setThreads([]);
+          setUnreadByThread({});
+          return;
+        }
+
+        const studentIds = Array.from(new Set(activeThreadRows.map((t) => t.student_id)));
+        const threadIds = activeThreadRows.map((t) => t.id);
+
+        const [{ data: studentRows }, { data: unreadRows, error: unreadErr }] =
+          await Promise.all([
+            supabase
+              .from('profiles')
+              .select('id, name, role, class_name')
+              .eq('institute_id', instituteId)
+              .in('id', studentIds),
+            supabase
+              .from('chat_messages')
+              .select('thread_id')
+              .eq('institute_id', instituteId)
+              .in('thread_id', threadIds)
+              .neq('sender_id', currentUser.id)
+              .eq('is_read', false),
+          ]);
 
         const studentMap: Record<string, ChatUserSummary> = {};
         (studentRows as ChatUserSummary[] | null)?.forEach((s) => {
           studentMap[s.id] = s;
         });
 
-        const merged: TeacherThreadItem[] = threadRows.map((t) => ({
-          ...t,
-          student: studentMap[t.student_id] || {
-            id: t.student_id,
-            name: 'Student',
-            role: 'student',
-          },
-        }));
+        const merged: TeacherThreadItem[] = activeThreadRows
+          .map((t) => ({
+            ...t,
+            student: studentMap[t.student_id] || {
+              id: t.student_id,
+              name: 'Student',
+              role: 'student',
+            },
+          }))
+          .sort(
+            (a, b) =>
+              parseTimestamp(b.last_message_at) - parseTimestamp(a.last_message_at)
+          );
 
         setThreads(merged);
+
+        if (!unreadErr && unreadRows) {
+          const counts: Record<string, number> = {};
+          unreadRows.forEach((row: { thread_id: string }) => {
+            counts[row.thread_id] = (counts[row.thread_id] || 0) + 1;
+          });
+          setUnreadByThread(counts);
+        } else {
+          setUnreadByThread({});
+        }
       } catch (err: any) {
         console.error('Error loading teacher chat inbox:', err?.message);
       } finally {
@@ -93,6 +179,44 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
     [currentUser?.id, instituteId]
   );
 
+  const loadRosterStudents = useCallback(async () => {
+    if (!instituteId) return;
+    setRosterLoading(true);
+    try {
+      const { data, error } = await supabase
+        .from('profiles')
+        .select('id, name, role, class_name')
+        .eq('institute_id', instituteId)
+        .ilike('role', 'student')
+        .order('name', { ascending: true });
+
+      if (error) throw error;
+
+      const normalized = ((data as any[]) || [])
+        .filter((row) => String(row.role || '').trim().toLowerCase() === 'student')
+        .map((row) => ({
+          id: row.id,
+          name: row.name || 'Student',
+          role: row.role,
+          class_name: row.class_name,
+        }));
+
+      setRosterStudents(normalized);
+    } catch (err: any) {
+      console.error('Error loading student roster:', err?.message);
+      setRosterStudents([]);
+    } finally {
+      setRosterLoading(false);
+    }
+  }, [instituteId]);
+
+  const handleOpenNewChatModal = () => {
+    setNewChatVisible(true);
+    setStudentQuery('');
+    setSelectedClass('All');
+    void loadRosterStudents();
+  };
+
   useEffect(() => {
     loadTeacherThreads(false);
   }, [loadTeacherThreads]);
@@ -100,7 +224,7 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
   useEffect(() => {
     if (!currentUser?.id || !instituteId) return;
     const channel = supabase
-      .channel(`teacher_threads_${currentUser.id}`)
+      .channel(`teacher_inbox_${currentUser.id}`)
       .on(
         'postgres_changes',
         {
@@ -110,7 +234,19 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
           filter: `teacher_id=eq.${currentUser.id}`,
         },
         () => {
-          loadTeacherThreads(false);
+          void loadTeacherThreads(false);
+        }
+      )
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'chat_messages',
+          filter: `institute_id=eq.${instituteId}`,
+        },
+        () => {
+          void loadTeacherThreads(false);
         }
       )
       .subscribe();
@@ -119,6 +255,42 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
       supabase.removeChannel(channel);
     };
   }, [currentUser?.id, instituteId, loadTeacherThreads]);
+
+  const totalUnreadThreads = useMemo(
+    () => threads.filter((t) => (unreadByThread[t.id] || 0) > 0).length,
+    [threads, unreadByThread]
+  );
+
+  const visibleThreads = useMemo(() => {
+    if (inboxFilter === 'unread') {
+      return threads.filter((t) => (unreadByThread[t.id] || 0) > 0);
+    }
+    return threads;
+  }, [threads, unreadByThread, inboxFilter]);
+
+  const availableClasses = useMemo(() => {
+    const unique = new Set<string>();
+    rosterStudents.forEach((s) => {
+      if (s.class_name && s.class_name.trim()) {
+        unique.add(s.class_name.trim());
+      }
+    });
+    return ['All', ...Array.from(unique).sort((a, b) => a.localeCompare(b))];
+  }, [rosterStudents]);
+
+  const filteredRosterStudents = useMemo(() => {
+    const q = studentQuery.trim().toLowerCase();
+    return rosterStudents.filter((s) => {
+      const matchesClass =
+        selectedClass === 'All' || (s.class_name || '').trim() === selectedClass;
+      if (!matchesClass) return false;
+      if (!q) return true;
+      return (
+        (s.name || '').toLowerCase().includes(q) ||
+        (s.class_name || '').toLowerCase().includes(q)
+      );
+    });
+  }, [rosterStudents, selectedClass, studentQuery]);
 
   if (activeStudent && currentUser?.id) {
     return (
@@ -130,7 +302,7 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
         initialThreadId={activeStudent.threadId}
         onBack={() => {
           setActiveStudent(null);
-          loadTeacherThreads(false);
+          void loadTeacherThreads(false);
         }}
       />
     );
@@ -149,7 +321,45 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
           <Text style={styles.topTitle}>Student Messages</Text>
           <Text style={styles.topSub}>{threads.length} Conversation(s)</Text>
         </View>
-        <View style={{ width: 34 }} />
+        <TouchableOpacity
+          onPress={handleOpenNewChatModal}
+          style={styles.newChatBtn}
+          activeOpacity={0.85}
+        >
+          <Plus size={18} color="#ffffff" />
+        </TouchableOpacity>
+      </View>
+
+      <View style={styles.filterRow}>
+        <TouchableOpacity
+          onPress={() => setInboxFilter('all')}
+          style={[styles.filterPill, inboxFilter === 'all' && styles.filterPillActive]}
+          activeOpacity={0.8}
+        >
+          <Text
+            style={[
+              styles.filterPillText,
+              inboxFilter === 'all' && styles.filterPillTextActive,
+            ]}
+          >
+            All ({threads.length})
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          onPress={() => setInboxFilter('unread')}
+          style={[styles.filterPill, inboxFilter === 'unread' && styles.filterPillActive]}
+          activeOpacity={0.8}
+        >
+          <Text
+            style={[
+              styles.filterPillText,
+              inboxFilter === 'unread' && styles.filterPillTextActive,
+            ]}
+          >
+            Unread ({totalUnreadThreads})
+          </Text>
+        </TouchableOpacity>
       </View>
 
       <ScrollView
@@ -164,13 +374,20 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
       >
         {loading ? (
           <ActivityIndicator size="small" color="#2563eb" style={{ marginVertical: 24 }} />
-        ) : threads.length === 0 ? (
+        ) : visibleThreads.length === 0 ? (
           <View style={styles.emptyCard}>
-            <Text style={styles.emptyText}>No student chats yet.</Text>
+            <Text style={styles.emptyText}>
+              {inboxFilter === 'unread'
+                ? 'No unread messages right now.'
+                : 'No student chats yet. Tap + to message a student.'}
+            </Text>
           </View>
         ) : (
-          threads.map((item) => {
+          visibleThreads.map((item) => {
             const st = item.student;
+            const unreadCount = unreadByThread[item.id] || 0;
+            const timeLabel = formatInboxTime(item.last_message_at);
+
             return (
               <TouchableOpacity
                 key={item.id}
@@ -190,20 +407,146 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
                 </View>
 
                 <View style={{ flex: 1 }}>
-                  <Text style={styles.nameText}>
-                    {st?.name || 'Student'} {st?.class_name ? `(${st.class_name})` : ''}
-                  </Text>
-                  <Text style={styles.previewText} numberOfLines={1}>
+                  <View style={styles.nameRow}>
+                    <Text style={styles.nameText} numberOfLines={1}>
+                      {st?.name || 'Student'} {st?.class_name ? `(${st.class_name})` : ''}
+                    </Text>
+                    {unreadCount > 0 ? (
+                      <View style={styles.unreadBadge}>
+                        <Text style={styles.unreadText}>
+                          {unreadCount > 99 ? '99+' : unreadCount}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Text
+                    style={[styles.previewText, unreadCount > 0 && styles.previewTextUnread]}
+                    numberOfLines={1}
+                  >
                     {item.last_message || 'Tap to view chat'}
                   </Text>
                 </View>
 
-                <MessageSquare size={16} color="#64748b" />
+                <View style={styles.rightCol}>
+                  {timeLabel ? (
+                    <Text style={[styles.timeText, unreadCount > 0 && styles.timeTextUnread]}>
+                      {timeLabel}
+                    </Text>
+                  ) : null}
+                  <MessageSquare size={15} color={unreadCount > 0 ? '#16a34a' : '#64748b'} />
+                </View>
               </TouchableOpacity>
             );
           })
         )}
       </ScrollView>
+
+      <Modal
+        visible={newChatVisible}
+        animationType="slide"
+        transparent
+        onRequestClose={() => setNewChatVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalSheet, { paddingBottom: Math.max(insets.bottom, 16) + 8 }]}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Start New Chat</Text>
+              <TouchableOpacity
+                onPress={() => setNewChatVisible(false)}
+                style={styles.modalCloseBtn}
+              >
+                <X size={18} color="#334155" />
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.searchBox}>
+              <Search size={16} color="#64748b" />
+              <TextInput
+                value={studentQuery}
+                onChangeText={setStudentQuery}
+                placeholder="Search student by name or class..."
+                placeholderTextColor="#94a3b8"
+                style={styles.searchInput}
+              />
+            </View>
+
+            {availableClasses.length > 1 ? (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.chipsRow}
+              >
+                {availableClasses.map((cls) => {
+                  const active = selectedClass === cls;
+                  return (
+                    <TouchableOpacity
+                      key={cls}
+                      onPress={() => setSelectedClass(cls)}
+                      style={[styles.chip, active && styles.chipActive]}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={[styles.chipText, active && styles.chipTextActive]}>
+                        {cls}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            ) : null}
+
+            <ScrollView
+              style={styles.rosterScroll}
+              contentContainerStyle={{ gap: 8, paddingBottom: 12 }}
+              showsVerticalScrollIndicator={false}
+            >
+              {rosterLoading ? (
+                <ActivityIndicator
+                  size="small"
+                  color="#2563eb"
+                  style={{ marginVertical: 20 }}
+                />
+              ) : filteredRosterStudents.length === 0 ? (
+                <View style={styles.emptyCard}>
+                  <Text style={styles.emptyText}>No matching students found.</Text>
+                </View>
+              ) : (
+                filteredRosterStudents.map((student) => {
+                  const existingThread = threads.find((t) => t.student_id === student.id);
+                  return (
+                    <TouchableOpacity
+                      key={student.id}
+                      onPress={() => {
+                        setNewChatVisible(false);
+                        setActiveStudent({
+                          threadId: existingThread?.id,
+                          student,
+                        });
+                      }}
+                      style={styles.rosterItem}
+                      activeOpacity={0.85}
+                    >
+                      <View style={styles.rosterAvatar}>
+                        <Text style={styles.rosterAvatarText}>
+                          {(student.name || 'S').charAt(0).toUpperCase()}
+                        </Text>
+                      </View>
+                      <View style={{ flex: 1 }}>
+                        <Text style={styles.nameText} numberOfLines={1}>
+                          {student.name || 'Student'}
+                        </Text>
+                        <Text style={styles.previewText} numberOfLines={1}>
+                          {student.class_name ? `Class: ${student.class_name}` : 'Student'}
+                        </Text>
+                      </View>
+                      <MessageSquare size={15} color="#2563eb" />
+                    </TouchableOpacity>
+                  );
+                })
+              )}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 };
@@ -215,7 +558,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    paddingBottom: 14,
+    paddingBottom: 12,
     backgroundColor: '#ffffff',
     borderBottomWidth: 1,
     borderBottomColor: '#e2e8f0',
@@ -229,9 +572,37 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  newChatBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: '#2563eb',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
   headerCenter: { flex: 1, alignItems: 'center' },
   topTitle: { fontSize: 16, fontWeight: '800', color: '#0f172a' },
   topSub: { fontSize: 11, color: '#64748b', marginTop: 1 },
+  filterRow: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+  },
+  filterPill: {
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 16,
+    backgroundColor: '#ffffff',
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+  },
+  filterPillActive: {
+    backgroundColor: '#0f172a',
+    borderColor: '#0f172a',
+  },
+  filterPillText: { fontSize: 12, fontWeight: '700', color: '#475569' },
+  filterPillTextActive: { color: '#ffffff' },
   content: { padding: 16, gap: 10 },
   threadCard: {
     flexDirection: 'row',
@@ -252,8 +623,23 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   avatarText: { color: '#15803d', fontWeight: '800', fontSize: 15 },
-  nameText: { fontSize: 14, fontWeight: '700', color: '#0f172a' },
+  nameRow: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  nameText: { fontSize: 14, fontWeight: '700', color: '#0f172a', flexShrink: 1 },
+  unreadBadge: {
+    minWidth: 20,
+    height: 20,
+    borderRadius: 10,
+    paddingHorizontal: 6,
+    backgroundColor: '#16a34a',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  unreadText: { color: '#ffffff', fontSize: 10, fontWeight: '800' },
   previewText: { fontSize: 12, color: '#64748b', marginTop: 2 },
+  previewTextUnread: { color: '#0f172a', fontWeight: '600' },
+  rightCol: { alignItems: 'flex-end', gap: 4 },
+  timeText: { fontSize: 10, color: '#64748b', fontWeight: '500' },
+  timeTextUnread: { color: '#16a34a', fontWeight: '700' },
   emptyCard: {
     backgroundColor: '#ffffff',
     borderRadius: 14,
@@ -263,4 +649,89 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   emptyText: { fontSize: 12, color: '#64748b', textAlign: 'center' },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.45)',
+    justifyContent: 'flex-end',
+  },
+  modalSheet: {
+    backgroundColor: '#ffffff',
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    paddingHorizontal: 16,
+    paddingTop: 14,
+    maxHeight: '78%',
+  },
+  modalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 12,
+  },
+  modalTitle: { fontSize: 16, fontWeight: '800', color: '#0f172a' },
+  modalCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: '#f1f5f9',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  searchBox: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    borderWidth: 1,
+    borderColor: '#cbd5e1',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    backgroundColor: '#f8fafc',
+    marginBottom: 10,
+  },
+  searchInput: {
+    flex: 1,
+    height: 40,
+    fontSize: 13,
+    color: '#0f172a',
+  },
+  chipsRow: {
+    gap: 8,
+    paddingBottom: 10,
+  },
+  chip: {
+    paddingHorizontal: 12,
+    paddingVertical: 5,
+    borderRadius: 14,
+    backgroundColor: '#f1f5f9',
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+  },
+  chipActive: {
+    backgroundColor: '#2563eb',
+    borderColor: '#2563eb',
+  },
+  chipText: { fontSize: 12, fontWeight: '600', color: '#334155' },
+  chipTextActive: { color: '#ffffff' },
+  rosterScroll: {
+    marginTop: 4,
+  },
+  rosterItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    padding: 10,
+    borderRadius: 14,
+    borderWidth: 1,
+    borderColor: '#e2e8f0',
+    backgroundColor: '#ffffff',
+  },
+  rosterAvatar: {
+    width: 38,
+    height: 38,
+    borderRadius: 19,
+    backgroundColor: '#dbeafe',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  rosterAvatarText: { color: '#1d4ed8', fontWeight: '800', fontSize: 14 },
 });
