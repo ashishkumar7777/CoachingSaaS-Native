@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -27,6 +27,8 @@ interface TeacherThreadItem {
 
 export interface TeacherChatInboxScreenProps {
   onBack: () => void;
+  initialThreadId?: string;
+  initialTapKey?: string;
 }
 
 function formatInboxTime(iso?: string | null): string {
@@ -66,6 +68,8 @@ function hasRealMessage(thread?: { last_message?: string | null }): boolean {
 
 export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
   onBack,
+  initialThreadId,
+  initialTapKey,
 }) => {
   const insets = useSafeAreaInsets();
   const { currentUser } = useAuth();
@@ -81,6 +85,8 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
     threadId?: string;
     student: ChatUserSummary;
   } | null>(null);
+
+  const handledTapKeyRef = useRef<string | null>(null);
 
   // New Chat Modal state
   const [newChatVisible, setNewChatVisible] = useState<boolean>(false);
@@ -178,6 +184,66 @@ export const TeacherChatInboxScreen: React.FC<TeacherChatInboxScreenProps> = ({
     },
     [currentUser?.id, instituteId]
   );
+
+  useEffect(() => {
+    if (!initialThreadId || !currentUser?.id || loading) return;
+
+    const tapKey = initialTapKey || String(initialThreadId);
+    if (handledTapKeyRef.current === tapKey) return;
+
+    const matchedThread = threads.find(
+      (t) => String(t.id) === String(initialThreadId)
+    );
+
+    if (matchedThread) {
+      handledTapKeyRef.current = tapKey;
+      setActiveStudent({
+        threadId: matchedThread.id,
+        student: matchedThread.student || {
+          id: matchedThread.student_id,
+          name: 'Student',
+          role: 'student',
+        },
+      });
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        const { data: threadRow } = await supabase
+          .from('chat_threads')
+          .select('id, student_id, teacher_id')
+          .eq('id', initialThreadId)
+          .maybeSingle();
+
+        if (!threadRow || cancelled) return;
+
+        const { data: studentRow } = await supabase
+          .from('profiles')
+          .select('id, name, role, class_name')
+          .eq('id', threadRow.student_id)
+          .maybeSingle();
+
+        if (cancelled) return;
+        handledTapKeyRef.current = tapKey;
+        setActiveStudent({
+          threadId: String(threadRow.id),
+          student: (studentRow as ChatUserSummary) || {
+            id: String(threadRow.student_id),
+            name: 'Student',
+            role: 'student',
+          },
+        });
+      } catch (err: any) {
+        console.error('Deep-link thread lookup failed:', err?.message);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialThreadId, initialTapKey, currentUser?.id, loading, threads]);
 
   const loadRosterStudents = useCallback(async () => {
     if (!instituteId) return;

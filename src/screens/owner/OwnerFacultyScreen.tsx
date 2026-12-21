@@ -29,9 +29,6 @@ interface OwnerFacultyScreenProps {
   onDataChanged: () => Promise<void> | void;
 }
 
-const SUBJECTS = ['Mathematics', 'Physics', 'Chemistry', 'Biology'];
-const CLASSES = ['9th', '10th', '11th', '12th'];
-
 export const OwnerFacultyScreen: React.FC<OwnerFacultyScreenProps> = ({
   instituteId,
   teachers,
@@ -44,8 +41,6 @@ export const OwnerFacultyScreen: React.FC<OwnerFacultyScreenProps> = ({
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [pin, setPin] = useState('123456');
-  const [subject, setSubject] = useState('Mathematics');
-  const [assignedClasses, setAssignedClasses] = useState<string[]>(['9th', '10th']);
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
@@ -55,8 +50,6 @@ export const OwnerFacultyScreen: React.FC<OwnerFacultyScreenProps> = ({
     setName('');
     setPhone('');
     setPin('123456');
-    setSubject('Mathematics');
-    setAssignedClasses(['9th', '10th']);
   };
 
   const handleSave = async () => {
@@ -78,33 +71,33 @@ export const OwnerFacultyScreen: React.FC<OwnerFacultyScreenProps> = ({
           .update({
             name: name.trim(),
             phone: cleanPhone,
-            enrolled_subjects: [subject],
-            assigned_classes: assignedClasses,
           })
           .eq('id', editingId)
           .eq('institute_id', instituteId);
         if (error) throw error;
 
-        await supabase.rpc('update_user_credentials', {
-          p_user_id: editingId,
-          p_new_phone: cleanPhone,
-          p_new_pin: pin.trim() || null,
-        });
+        if (pin.trim()) {
+          await supabase.rpc('update_user_credentials', {
+            p_user_id: editingId,
+            p_new_phone: cleanPhone,
+            p_new_pin: pin.trim(),
+          });
+        }
       } else {
         const { error } = await supabase.rpc('onboard_teacher', {
           p_institute_id: instituteId,
           p_name: name.trim(),
           p_phone: cleanPhone,
           p_pin: pin.trim() || '123456',
-          p_subject: subject,
-          p_assigned_classes: assignedClasses,
+          p_subject: 'General',
+          p_assigned_classes: [],
         });
         if (error) throw error;
       }
 
       await onDataChanged();
       resetForm();
-      Alert.alert('Saved', 'Faculty details saved.');
+      Alert.alert('Saved', 'Faculty login saved. Assign batches to grant student access.');
     } catch (err: any) {
       Alert.alert('Error', err?.message || 'Could not save faculty.');
     } finally {
@@ -193,41 +186,9 @@ export const OwnerFacultyScreen: React.FC<OwnerFacultyScreenProps> = ({
               style={styles.input}
             />
 
-            <Text style={styles.label}>Assigned Subject</Text>
-            <View style={styles.chipRow}>
-              {SUBJECTS.map((sub) => {
-                const active = subject === sub;
-                return (
-                  <TouchableOpacity
-                    key={sub}
-                    onPress={() => setSubject(sub)}
-                    style={[styles.chip, active && styles.chipActive]}
-                  >
-                    <Text style={[styles.chipText, active && styles.chipTextActive]}>{sub}</Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-
-            <Text style={styles.label}>Assigned Classes</Text>
-            <View style={styles.chipRow}>
-              {CLASSES.map((cls) => {
-                const active = assignedClasses.includes(cls);
-                return (
-                  <TouchableOpacity
-                    key={cls}
-                    onPress={() =>
-                      setAssignedClasses((prev) =>
-                        prev.includes(cls) ? prev.filter((c) => c !== cls) : [...prev, cls]
-                      )
-                    }
-                    style={[styles.chip, active && styles.chipActive]}
-                  >
-                    <Text style={[styles.chipText, active && styles.chipTextActive]}>{cls}</Text>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
+            <Text style={styles.hintText}>
+              Student visibility is controlled by batch assignments (no fixed class needed here).
+            </Text>
 
             <TouchableOpacity disabled={saving} onPress={handleSave} style={styles.saveBtn}>
               {saving ? (
@@ -246,8 +207,7 @@ export const OwnerFacultyScreen: React.FC<OwnerFacultyScreenProps> = ({
             <View style={{ flex: 1 }}>
               <Text style={styles.name}>{t.name}</Text>
               <Text style={styles.meta}>
-                {(t.enrolled_subjects?.join(', ') || t.subject || 'Subject')} •{' '}
-                {(t.assigned_classes?.join(', ') || 'All Classes')} • {t.phone}
+                {t.phone} • Batch-scoped access
               </Text>
             </View>
             <View style={{ flexDirection: 'row', gap: 6 }}>
@@ -256,10 +216,6 @@ export const OwnerFacultyScreen: React.FC<OwnerFacultyScreenProps> = ({
                   setEditingId(t.id);
                   setName(t.name);
                   setPhone(t.phone);
-                  setSubject(t.enrolled_subjects?.[0] || t.subject || 'Mathematics');
-                  setAssignedClasses(
-                    t.assigned_classes?.length ? t.assigned_classes : ['9th', '10th']
-                  );
                   setPin('');
                   setShowForm(true);
                 }}
@@ -327,7 +283,7 @@ const styles = StyleSheet.create({
   formTitle: { fontSize: 14, fontWeight: '800', color: '#0f172a' },
   cancelBtn: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   cancelText: { fontSize: 11, fontWeight: '700', color: '#64748b' },
-  label: { fontSize: 11, fontWeight: '700', color: '#334155', marginTop: 2 },
+  hintText: { fontSize: 11, color: '#64748b', lineHeight: 16 },
   input: {
     borderWidth: 1,
     borderColor: '#cbd5e1',
@@ -338,18 +294,6 @@ const styles = StyleSheet.create({
     backgroundColor: '#f8fafc',
     color: '#0f172a',
   },
-  chipRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
-  chip: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 10,
-    backgroundColor: '#f8fafc',
-    borderWidth: 1,
-    borderColor: '#cbd5e1',
-  },
-  chipActive: { backgroundColor: '#4f46e5', borderColor: '#4f46e5' },
-  chipText: { fontSize: 11, fontWeight: '700', color: '#334155' },
-  chipTextActive: { color: '#ffffff' },
   saveBtn: {
     backgroundColor: '#4f46e5',
     borderRadius: 12,

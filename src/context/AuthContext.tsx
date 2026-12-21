@@ -1,6 +1,10 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
+import { Platform } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import Constants from 'expo-constants';
+import * as Notifications from 'expo-notifications';
 import { supabase } from '../services/supabase';
+import { registerForPushNotificationsAsync } from '../services/pushNotifications';
 
 export type UserRole = 'owner' | 'teacher' | 'student';
 
@@ -56,6 +60,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     };
     loadSession();
   }, []);
+
+  // Automatically register push token whenever a user session is active
+  useEffect(() => {
+    if (!currentUser?.id || !currentUser?.institute_id) return;
+
+    void registerForPushNotificationsAsync(
+      currentUser.id,
+      currentUser.institute_id,
+      currentUser.role || 'student'
+    );
+  }, [currentUser?.id, currentUser?.institute_id, currentUser?.role]);
 
   const loginWithPin = async (
     phone: string,
@@ -133,6 +148,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = async () => {
+    // Clean up this device's push token before clearing session
+    try {
+      if (Platform.OS !== 'web' && currentUser?.id) {
+        const projectId =
+          Constants.expoConfig?.extra?.eas?.projectId ??
+          (Constants as any)?.easConfig?.projectId;
+        const tokenData = await Notifications.getExpoPushTokenAsync(
+          projectId ? { projectId } : undefined
+        );
+        if (tokenData?.data) {
+          await supabase
+            .from('push_tokens')
+            .delete()
+            .eq('user_id', currentUser.id)
+            .eq('expo_push_token', tokenData.data);
+        }
+      }
+    } catch {
+      // Safe to ignore on Expo Go / simulator
+    }
+
     setCurrentUser(null);
     await AsyncStorage.removeItem(SESSION_STORAGE_KEY);
   };

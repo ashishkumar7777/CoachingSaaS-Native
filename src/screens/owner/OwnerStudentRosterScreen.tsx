@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   View,
   Text,
@@ -12,6 +12,11 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { ArrowLeft, Pencil, Trash2, XCircle } from 'lucide-react-native';
 import { supabase } from '../../services/supabase';
+import {
+  ClassGroup,
+  assignStudentToClassGroup,
+  getClassGroups,
+} from '../../services/classGroupsService';
 import { OwnerStudentItem } from './OwnerFeeLedgerScreen';
 
 interface OwnerStudentRosterScreenProps {
@@ -21,8 +26,12 @@ interface OwnerStudentRosterScreenProps {
   onDataChanged: () => Promise<void> | void;
 }
 
-const SUBJECTS = ['Mathematics', 'Physics', 'Chemistry', 'Biology'];
-const CLASSES = ['9th', '10th', '11th', '12th'];
+interface EnrollmentRow {
+  student_id: string;
+  class_group_id: string;
+  is_active: boolean;
+}
+
 const FEE_PRESETS = ['1200', '1500', '2500', '3500'];
 
 export const OwnerStudentRosterScreen: React.FC<OwnerStudentRosterScreenProps> = ({
@@ -37,26 +46,94 @@ export const OwnerStudentRosterScreen: React.FC<OwnerStudentRosterScreenProps> =
     '0'
   )}`;
 
+  const [groups, setGroups] = useState<ClassGroup[]>([]);
+  const [enrollments, setEnrollments] = useState<EnrollmentRow[]>([]);
+  const [loadingGroups, setLoadingGroups] = useState<boolean>(false);
+
   const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingSubjects, setEditingSubjects] = useState<string[]>([]);
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
   const [pin, setPin] = useState('123456');
-  const [className, setClassName] = useState('10th');
-  const [subjects, setSubjects] = useState<string[]>(['Mathematics']);
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
   const [monthlyFee, setMonthlyFee] = useState('1500');
   const [feeStatus, setFeeStatus] = useState<'PAID' | 'UNPAID'>('UNPAID');
   const [saving, setSaving] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
+  const loadBatchesAndEnrollments = useCallback(async () => {
+    if (!instituteId) return;
+    setLoadingGroups(true);
+    try {
+      const [groupList, enrollRes] = await Promise.all([
+        getClassGroups(instituteId),
+        supabase
+          .from('student_class_groups')
+          .select('student_id, class_group_id, is_active')
+          .eq('institute_id', instituteId)
+          .eq('is_active', true),
+      ]);
+
+      setGroups(groupList);
+      if (!enrollRes.error && enrollRes.data) {
+        setEnrollments(enrollRes.data as EnrollmentRow[]);
+      }
+
+      setSelectedGroupId((prev) => {
+        if (prev && groupList.some((g) => g.id === prev)) return prev;
+        return groupList[0]?.id ?? null;
+      });
+    } catch (err: any) {
+      console.error('Error loading batches for student roster:', err?.message);
+    } finally {
+      setLoadingGroups(false);
+    }
+  }, [instituteId]);
+
+  useEffect(() => {
+    void loadBatchesAndEnrollments();
+  }, [loadBatchesAndEnrollments]);
+
+  const groupNameById = useMemo(() => {
+    const map: Record<string, string> = {};
+    groups.forEach((g) => {
+      map[g.id] = g.name;
+    });
+    return map;
+  }, [groups]);
+
+  const studentBatchNames = useMemo(() => {
+    const map: Record<string, string[]> = {};
+    enrollments.forEach((e) => {
+      if (!e.is_active) return;
+      const gName = groupNameById[e.class_group_id];
+      if (!gName) return;
+      if (!map[e.student_id]) map[e.student_id] = [];
+      if (!map[e.student_id].includes(gName)) {
+        map[e.student_id].push(gName);
+      }
+    });
+    return map;
+  }, [enrollments, groupNameById]);
+
   const resetForm = () => {
     setEditingId(null);
+    setEditingSubjects([]);
     setName('');
     setPhone('');
     setPin('123456');
-    setClassName('10th');
-    setSubjects(['Mathematics']);
+    setSelectedGroupId(groups[0]?.id ?? null);
     setMonthlyFee('1500');
     setFeeStatus('UNPAID');
+  };
+
+  const syncBatchEnrollment = async (studentId: string, groupId: string | null) => {
+    if (!groupId) return;
+    await assignStudentToClassGroup({
+      instituteId,
+      studentId,
+      classGroupId: groupId,
+    });
   };
 
   const handleSave = async () => {
@@ -71,23 +148,32 @@ export const OwnerStudentRosterScreen: React.FC<OwnerStudentRosterScreenProps> =
     }
 
     const assignedFee = Number(monthlyFee) || 1500;
+    const chosenBatchName = selectedGroupId ? groupNameById[selectedGroupId] : null;
     setSaving(true);
 
     try {
       if (editingId) {
+        const updatePayload: Record<string, any> = {
+          name: name.trim(),
+          phone: cleanPhone,
+          monthly_fee: assignedFee,
+          fee_status: feeStatus,
+          enrolled_subjects: editingSubjects,
+        };
+        if (chosenBatchName) {
+          updatePayload.class_name = chosenBatchName;
+        }
+
         const { error } = await supabase
           .from('profiles')
-          .update({
-            name: name.trim(),
-            phone: cleanPhone,
-            class_name: className,
-            enrolled_subjects: subjects,
-            monthly_fee: assignedFee,
-            fee_status: feeStatus,
-          })
+          .update(updatePayload)
           .eq('id', editingId)
           .eq('institute_id', instituteId);
         if (error) throw error;
+
+        if (selectedGroupId) {
+          await syncBatchEnrollment(editingId, selectedGroupId);
+        }
 
         if (feeStatus === 'PAID') {
           await supabase.from('fee_payments').upsert(
@@ -110,41 +196,49 @@ export const OwnerStudentRosterScreen: React.FC<OwnerStudentRosterScreenProps> =
             .eq('fee_month', currentMonthKey);
         }
 
-        await supabase.rpc('update_user_credentials', {
-          p_user_id: editingId,
-          p_new_phone: cleanPhone,
-          p_new_pin: pin.trim() || null,
-        });
+        if (pin.trim()) {
+          await supabase.rpc('update_user_credentials', {
+            p_user_id: editingId,
+            p_new_phone: cleanPhone,
+            p_new_pin: pin.trim(),
+          });
+        }
       } else {
         const { data: createdId, error } = await supabase.rpc('onboard_student', {
           p_institute_id: instituteId,
           p_name: name.trim(),
           p_phone: cleanPhone,
           p_pin: pin.trim() || '123456',
-          p_class_name: className,
-          p_enrolled_subjects: subjects,
+          p_class_name: chosenBatchName || 'General',
+          p_enrolled_subjects: [],
           p_monthly_fee: assignedFee,
           p_fee_status: feeStatus,
         });
         if (error) throw error;
 
-        if (createdId && feeStatus === 'PAID') {
-          await supabase.from('fee_payments').upsert(
-            {
-              student_id: createdId,
-              institute_id: instituteId,
-              fee_month: currentMonthKey,
-              amount: assignedFee,
-              status: 'PAID',
-              payment_mode: 'CASH/UPI',
-              paid_date: new Date().toISOString().split('T')[0],
-            },
-            { onConflict: 'student_id,fee_month' }
-          );
+        if (createdId) {
+          if (selectedGroupId) {
+            await syncBatchEnrollment(createdId, selectedGroupId);
+          }
+
+          if (feeStatus === 'PAID') {
+            await supabase.from('fee_payments').upsert(
+              {
+                student_id: createdId,
+                institute_id: instituteId,
+                fee_month: currentMonthKey,
+                amount: assignedFee,
+                status: 'PAID',
+                payment_mode: 'CASH/UPI',
+                paid_date: new Date().toISOString().split('T')[0],
+              },
+              { onConflict: 'student_id,fee_month' }
+            );
+          }
         }
       }
 
-      await onDataChanged();
+      await Promise.all([onDataChanged(), loadBatchesAndEnrollments()]);
       resetForm();
       Alert.alert('Success', editingId ? 'Student updated.' : 'Student admitted.');
     } catch (err: any) {
@@ -164,7 +258,7 @@ export const OwnerStudentRosterScreen: React.FC<OwnerStudentRosterScreenProps> =
       if (error) {
         await supabase.from('profiles').delete().eq('id', id).eq('institute_id', instituteId);
       }
-      await onDataChanged();
+      await Promise.all([onDataChanged(), loadBatchesAndEnrollments()]);
       if (editingId === id) resetForm();
       Alert.alert('Deleted', `${studentName} removed.`);
     } catch (err: any) {
@@ -229,44 +323,31 @@ export const OwnerStudentRosterScreen: React.FC<OwnerStudentRosterScreenProps> =
             style={styles.input}
           />
 
-          <Text style={styles.label}>Class</Text>
-          <View style={styles.chipRow}>
-            {CLASSES.map((cls) => (
-              <TouchableOpacity
-                key={cls}
-                onPress={() => setClassName(cls)}
-                style={[styles.chip, className === cls && styles.chipActive]}
-              >
-                <Text style={[styles.chipText, className === cls && styles.chipTextActive]}>
-                  {cls}
-                </Text>
-              </TouchableOpacity>
-            ))}
-          </View>
-
-          <Text style={styles.label}>Subjects</Text>
-          <View style={styles.chipRow}>
-            {SUBJECTS.map((subj) => {
-              const active = subjects.includes(subj);
-              return (
-                <TouchableOpacity
-                  key={subj}
-                  onPress={() =>
-                    setSubjects((prev) =>
-                      prev.includes(subj)
-                        ? prev.length === 1
-                          ? prev
-                          : prev.filter((s) => s !== subj)
-                        : [...prev, subj]
-                    )
-                  }
-                  style={[styles.chip, active && styles.chipActive]}
-                >
-                  <Text style={[styles.chipText, active && styles.chipTextActive]}>{subj}</Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
+          <Text style={styles.label}>Batch / Group</Text>
+          {loadingGroups ? (
+            <ActivityIndicator size="small" color="#2563eb" style={{ alignSelf: 'flex-start' }} />
+          ) : groups.length === 0 ? (
+            <Text style={styles.hintText}>
+              No batches created yet. Create a batch under Batches & Groups to link visibility.
+            </Text>
+          ) : (
+            <View style={styles.chipRow}>
+              {groups.map((grp) => {
+                const active = selectedGroupId === grp.id;
+                return (
+                  <TouchableOpacity
+                    key={grp.id}
+                    onPress={() => setSelectedGroupId(grp.id)}
+                    style={[styles.chip, active && styles.chipActive]}
+                  >
+                    <Text style={[styles.chipText, active && styles.chipTextActive]}>
+                      {grp.name}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+          )}
 
           <Text style={styles.label}>Monthly Fee (₹)</Text>
           <TextInput
@@ -314,42 +395,60 @@ export const OwnerStudentRosterScreen: React.FC<OwnerStudentRosterScreenProps> =
           </TouchableOpacity>
         </View>
 
-        {students.map((s) => (
-          <View key={s.id} style={styles.card}>
-            <View style={{ flex: 1 }}>
-              <Text style={styles.name}>
-                {s.name} • {s.class_name || '10th'}
-              </Text>
-              <Text style={styles.meta}>
-                ₹{(s.monthly_fee || 1500).toLocaleString('en-IN')}/mo • {s.phone}
-              </Text>
+        {students.map((s) => {
+          const enrolledNames = studentBatchNames[s.id] || [];
+          const batchLabel =
+            enrolledNames.length > 0
+              ? enrolledNames.join(', ')
+              : s.class_name || 'Unassigned batch';
+
+          return (
+            <View key={s.id} style={styles.card}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.name}>
+                  {s.name} • {batchLabel}
+                </Text>
+                <Text style={styles.meta}>
+                  ₹{(s.monthly_fee || 1500).toLocaleString('en-IN')}/mo • {s.phone}
+                </Text>
+              </View>
+              <View style={{ flexDirection: 'row', gap: 6 }}>
+                <TouchableOpacity
+                  onPress={() => {
+                    const currentEnrollment = enrollments.find((e) => e.student_id === s.id);
+                    const matchedGroup =
+                      (currentEnrollment &&
+                        groups.find((g) => g.id === currentEnrollment.class_group_id)) ||
+                      groups.find((g) => g.name === s.class_name);
+
+                    setEditingId(s.id);
+                    setName(s.name);
+                    setPhone(s.phone);
+                    setSelectedGroupId(matchedGroup?.id ?? groups[0]?.id ?? null);
+                    setMonthlyFee(String(s.monthly_fee || 1500));
+                    setFeeStatus(s.fee_status === 'PAID' ? 'PAID' : 'UNPAID');
+                    setEditingSubjects(
+                      Array.isArray((s as any).enrolled_subjects)
+                        ? (s as any).enrolled_subjects
+                        : []
+                    );
+                    setPin('');
+                  }}
+                  style={styles.iconBtn}
+                >
+                  <Pencil size={14} color="#2563eb" />
+                </TouchableOpacity>
+                <TouchableOpacity
+                  disabled={deletingId === s.id}
+                  onPress={() => handleDelete(s.id, s.name)}
+                  style={styles.delBtn}
+                >
+                  <Trash2 size={14} color="#dc2626" />
+                </TouchableOpacity>
+              </View>
             </View>
-            <View style={{ flexDirection: 'row', gap: 6 }}>
-              <TouchableOpacity
-                onPress={() => {
-                  setEditingId(s.id);
-                  setName(s.name);
-                  setPhone(s.phone);
-                  setClassName(s.class_name || '10th');
-                  setMonthlyFee(String(s.monthly_fee || 1500));
-                  setFeeStatus(s.fee_status === 'PAID' ? 'PAID' : 'UNPAID');
-                  setSubjects(s.enrolled_subjects?.length ? s.enrolled_subjects : ['Mathematics']);
-                  setPin('');
-                }}
-                style={styles.iconBtn}
-              >
-                <Pencil size={14} color="#2563eb" />
-              </TouchableOpacity>
-              <TouchableOpacity
-                disabled={deletingId === s.id}
-                onPress={() => handleDelete(s.id, s.name)}
-                style={styles.delBtn}
-              >
-                <Trash2 size={14} color="#dc2626" />
-              </TouchableOpacity>
-            </View>
-          </View>
-        ))}
+          );
+        })}
       </ScrollView>
     </View>
   );
@@ -391,6 +490,7 @@ const styles = StyleSheet.create({
   cancelBtn: { flexDirection: 'row', alignItems: 'center', gap: 4 },
   cancelText: { fontSize: 11, fontWeight: '700', color: '#64748b' },
   label: { fontSize: 11, fontWeight: '700', color: '#334155', marginTop: 2 },
+  hintText: { fontSize: 11, color: '#64748b', lineHeight: 16 },
   input: {
     borderWidth: 1,
     borderColor: '#cbd5e1',

@@ -23,6 +23,7 @@ import {
   UserCheck,
   Users,
 } from 'lucide-react-native';
+import type { NotificationTapPayload } from '../../App';
 import { useAuth } from '../context/AuthContext';
 import { supabase } from '../services/supabase';
 import {
@@ -57,7 +58,15 @@ type TeacherRoute =
   | 'profile'
   | 'chat';
 
-export const TeacherDashboardScreen: React.FC = () => {
+export interface TeacherDashboardProps {
+  pendingNotification?: NotificationTapPayload | null;
+  onNotificationHandled?: () => void;
+}
+
+export const TeacherDashboardScreen: React.FC<TeacherDashboardProps> = ({
+  pendingNotification,
+  onNotificationHandled,
+}) => {
   const insets = useSafeAreaInsets();
   const { currentUser, logout, refreshProfile } = useAuth();
   const instituteId = currentUser?.institute_id || 'inst_demo_01';
@@ -66,6 +75,8 @@ export const TeacherDashboardScreen: React.FC = () => {
   const [selectedBatchId, setSelectedBatchId] = useState<string>('ALL');
   const [editingMaterial, setEditingMaterial] = useState<TeacherMaterialItem | null>(null);
   const [selectedStudent, setSelectedStudent] = useState<TeacherStudentProfile | null>(null);
+  const [pendingChatThreadId, setPendingChatThreadId] = useState<string | null>(null);
+  const [pendingChatTapKey, setPendingChatTapKey] = useState<string | null>(null);
 
   const [assignedBatches, setAssignedBatches] = useState<TeacherBatchItem[]>([]);
   const [assignedStudents, setAssignedStudents] = useState<TeacherStudentProfile[]>([]);
@@ -256,6 +267,30 @@ export const TeacherDashboardScreen: React.FC = () => {
     fetchLiveMaterials();
   }, [fetchLiveMaterials]);
 
+  useEffect(() => {
+    if (!pendingNotification) return;
+
+    setEditingMaterial(null);
+    setSelectedStudent(null);
+
+    if (pendingNotification.screen === 'chat') {
+      const threadId = pendingNotification.threadId ?? null;
+      setPendingChatThreadId(threadId);
+      setPendingChatTapKey(
+        pendingNotification.tappedAt
+          ? `${pendingNotification.tappedAt}:${threadId ?? ''}`
+          : String(Date.now())
+      );
+      setRoute('chat');
+    } else if (pendingNotification.screen === 'notices') {
+      setPendingChatThreadId(null);
+      setPendingChatTapKey(null);
+      setRoute('syllabus');
+    }
+
+    onNotificationHandled?.();
+  }, [pendingNotification?.tappedAt, onNotificationHandled]);
+
   const cleanFirstName = (name: string) =>
     name.replace(/^(Prof\.|Dr\.|Mr\.|Mrs\.)\s+/i, '').split(' ')[0];
 
@@ -266,6 +301,8 @@ export const TeacherDashboardScreen: React.FC = () => {
   const goHome = () => {
     setEditingMaterial(null);
     setSelectedStudent(null);
+    setPendingChatThreadId(null);
+    setPendingChatTapKey(null);
     setRoute('home');
   };
 
@@ -413,7 +450,13 @@ export const TeacherDashboardScreen: React.FC = () => {
   }
 
   if (route === 'chat') {
-    return <TeacherChatInboxScreen onBack={goHome} />;
+    return (
+      <TeacherChatInboxScreen
+        onBack={goHome}
+        initialThreadId={pendingChatThreadId ?? undefined}
+        initialTapKey={pendingChatTapKey ?? undefined}
+      />
+    );
   }
 
   const quickCards = [
@@ -518,7 +561,11 @@ export const TeacherDashboardScreen: React.FC = () => {
       iconColor: '#0284c7',
       cardBg: '#f0f9ff',
       borderColor: '#bae6fd',
-      action: () => setRoute('chat'),
+      action: () => {
+        setPendingChatThreadId(null);
+        setPendingChatTapKey(null);
+        setRoute('chat');
+      },
     },
     {
       id: 'profile',

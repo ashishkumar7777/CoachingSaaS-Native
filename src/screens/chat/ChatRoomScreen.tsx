@@ -107,6 +107,12 @@ export const ChatRoomScreen: React.FC<ChatRoomScreenProps> = ({
   const [loading, setLoading] = useState<boolean>(true);
   const [sending, setSending] = useState<boolean>(false);
 
+  useEffect(() => {
+    if (initialThreadId && initialThreadId !== threadId) {
+      setThreadId(initialThreadId);
+    }
+  }, [initialThreadId, threadId]);
+
   const studentId = currentUserRole === 'student' ? currentUserId : peerUser.id;
   const teacherId = currentUserRole === 'teacher' ? currentUserId : peerUser.id;
 
